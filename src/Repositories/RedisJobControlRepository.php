@@ -889,8 +889,10 @@ LUA,
         foreach ($this->parkedQueues($target) as [$connection, $queue]) {
             $size = $this->redisQueue($connection, $queue)?->parkedSize($queue, $target->hash()) ?? 0;
 
-            $queues[] = ['connection' => $connection, 'queue' => $queue, 'parked' => $size];
-            $parked += $size;
+            if ($size > 0) {
+                $queues[] = ['connection' => $connection, 'queue' => $queue, 'parked' => $size];
+                $parked += $size;
+            }
         }
 
         return array_merge($metadata, $target->toArray(), [

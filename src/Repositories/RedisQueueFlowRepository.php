@@ -671,7 +671,9 @@ class RedisQueueFlowRepository implements QueueFlowRepository
                     $observations[$name] ??= $this->emptyObservation();
                     $observations[$name] = $this->observeJob($observations[$name], $job, $status);
 
-                    if ($status === 'pending') {
+                    // A parked job is held out of its queue until its class or
+                    // run is resumed, so it is not part of the backlog.
+                    if ($status === 'pending' && ($job->status ?? null) !== 'paused') {
                         $observations[$name]['pending']++;
                         $observations[$name]['wait'] = max(
                             $observations[$name]['wait'],
@@ -847,6 +849,7 @@ class RedisQueueFlowRepository implements QueueFlowRepository
             'name' => $class,
             'pending' => 0,
             'reserved' => 0,
+            'paused' => 0,
             'cancellation_requested' => 0,
             'cancelled' => 0,
             'completed' => 0,
@@ -856,7 +859,7 @@ class RedisQueueFlowRepository implements QueueFlowRepository
         ];
 
         $state = (string) $summary['status'];
-        $state = in_array($state, ['reserved', 'cancellation_requested', 'cancelled', 'completed', 'failed'], true)
+        $state = in_array($state, ['reserved', 'paused', 'cancellation_requested', 'cancelled', 'completed', 'failed'], true)
             ? $state
             : 'pending';
         $observation['job_classes'][$class][$state]++;
@@ -879,7 +882,7 @@ class RedisQueueFlowRepository implements QueueFlowRepository
     {
         $status = (string) ($job->status ?? $bucket);
         $status = match ($status) {
-            'completed', 'failed', 'reserved', 'cancelled' => $status,
+            'completed', 'failed', 'reserved', 'paused', 'cancelled' => $status,
             default => $bucket === 'completed' || $bucket === 'failed' ? $bucket : 'pending',
         };
 
@@ -962,6 +965,7 @@ class RedisQueueFlowRepository implements QueueFlowRepository
                     'name' => $name,
                     'pending' => 0,
                     'reserved' => 0,
+                    'paused' => 0,
                     'cancellation_requested' => 0,
                     'cancelled' => 0,
                     'completed' => 0,
@@ -970,7 +974,7 @@ class RedisQueueFlowRepository implements QueueFlowRepository
                     'latest_error' => null,
                 ];
 
-                foreach (['pending', 'reserved', 'cancellation_requested', 'cancelled', 'completed', 'failed'] as $state) {
+                foreach (['pending', 'reserved', 'paused', 'cancellation_requested', 'cancelled', 'completed', 'failed'] as $state) {
                     $classes[$name][$state] += (int) ($class[$state] ?? 0);
                 }
 
@@ -984,6 +988,7 @@ class RedisQueueFlowRepository implements QueueFlowRepository
                 'failed',
                 'pending',
                 'reserved',
+                'paused',
                 'cancellation_requested',
                 'cancelled',
                 'completed',

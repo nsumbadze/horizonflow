@@ -8,6 +8,7 @@ use Laravel\Horizon\Contracts\JobControlRepository;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\JobTarget;
 use Laravel\Horizon\Repositories\RedisJobControlRepository;
+use Laravel\Horizon\Repositories\RedisQueueFlowRepository;
 use Laravel\Horizon\Tests\Feature\Doubles\FailingJobControlRepository;
 use Laravel\Horizon\Tests\Feature\Jobs\BasicJob;
 use Laravel\Horizon\Tests\Feature\Jobs\ChainedRunJob;
@@ -233,6 +234,23 @@ class PauseTargetTest extends IntegrationTest
         $this->expectExceptionMessage('The job class name is invalid.');
 
         JobTarget::forClass('App\Jobs\Foo; rm -rf');
+    }
+
+    public function test_live_flow_shows_parked_jobs_apart_from_the_backlog(): void
+    {
+        $parked = Queue::push(new ChainedRunJob(1));
+        Queue::push(new BasicJob);
+
+        $this->controls()->pauseTarget(JobTarget::forClass(ChainedRunJob::class));
+
+        $queue = collect($this->app->make(RedisQueueFlowRepository::class)->get()['queues'])->firstWhere('name', 'default');
+        $job = collect($queue['jobs'])->firstWhere('id', $parked);
+        $class = collect($queue['job_classes'])->firstWhere('name', ChainedRunJob::class);
+
+        $this->assertSame('paused', $job['status']);
+        $this->assertFalse($job['cancellable']);
+        $this->assertSame(1, $class['paused']);
+        $this->assertSame(1, $queue['pending']);
     }
 
     public function test_nothing_is_paused_by_default(): void
