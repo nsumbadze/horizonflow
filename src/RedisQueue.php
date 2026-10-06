@@ -24,11 +24,11 @@ class RedisQueue extends BaseQueue
     protected $lastPushed;
 
     /**
-     * Reserved jobs that were parked rather than finished.
+     * Reserved jobs removed without running, so not recorded as completed.
      *
      * @var \WeakMap<\Illuminate\Queue\Jobs\RedisJob, bool>|null
      */
-    protected $parkedJobs;
+    protected $silentlyDeleted;
 
     /**
      * Get the number of queue jobs that are ready to process.
@@ -169,10 +169,15 @@ class RedisQueue extends BaseQueue
 
         $result = parent::pop($queue, $index);
 
-        // Jobs of a paused class or run are parked as they come off the queue,
-        // before the worker sees them, and the next job is tried instead. The
-        // bound keeps one pop from walking an arbitrarily long paused backlog.
-        for ($parked = 0; $result && $parked < 100 && $this->parkIfPaused($controls, $result); $parked++) {
+        // Jobs of a cancelled run are dropped, and jobs of a paused class or
+        // run are parked, as they come off the queue: the worker never sees
+        // them, and the next job is tried instead. The bound keeps one pop
+        // from walking an arbitrarily long held-back backlog.
+        for (
+            $skipped = 0;
+            $result && $skipped < 100 && ($this->dropIfCancelled($controls, $result) || $this->parkIfPaused($controls, $result));
+            $skipped++
+        ) {
             $result = parent::pop($queue, $index);
         }
 
@@ -256,10 +261,7 @@ class RedisQueue extends BaseQueue
         ) > 0;
 
         if ($parked) {
-            $this->parkedJobs ??= new \WeakMap;
-            $this->parkedJobs[$job] = true;
-
-            $job->delete();
+            $this->deleteSilently($job);
         }
 
         return $parked;
@@ -369,8 +371,8 @@ class RedisQueue extends BaseQueue
     {
         parent::deleteReserved($queue, $job);
 
-        if (isset($this->parkedJobs[$job])) {
-            unset($this->parkedJobs[$job]);
+        if (isset($this->silentlyDeleted[$job])) {
+            unset($this->silentlyDeleted[$job]);
 
             return;
         }
@@ -410,6 +412,63 @@ class RedisQueue extends BaseQueue
                 $event->connection($this->getConnectionName())->queue($queue)
             );
         }
+    }
+
+    /**
+     * Remove a reserved job without recording it as completed.
+     *
+     * The worker still sees it as deleted, so it is never run, but Horizon
+     * keeps whatever status the caller gave it, such as cancelled or paused.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    public function deleteSilently($job): void
+    {
+        $this->silentlyDeleted ??= new \WeakMap;
+        $this->silentlyDeleted[$job] = true;
+
+        $job->delete();
+    }
+
+    /**
+     * Drop a freshly reserved job if its run is cancelled.
+     *
+     * A lookup that fails here leaves the job alone: the DropCancelledRunJobs
+     * listener checks again before it runs and applies the configured
+     * failure policy there.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    protected function dropIfCancelled(?JobControlRepository $controls, $job): bool
+    {
+        if ($controls === null || ! $this->container) {
+            return false;
+        }
+
+        try {
+            if (! $controls->anyRunCancelled()) {
+                return false;
+            }
+
+            $payload = $job->payload();
+            $group = is_array($payload) ? $this->container->make(JobRunInspector::class)->groupForPayload($payload) : null;
+
+            if ($group === null || ! $controls->runCancelled($group)) {
+                return false;
+            }
+        } catch (\Throwable) {
+            return false;
+        }
+
+        try {
+            $controls->recordRunDrop($group, is_string($id = $job->getJobId()) ? $id : null);
+        } catch (\Throwable) {
+            // Bookkeeping never decides whether the drop happens.
+        }
+
+        $this->deleteSilently($job);
+
+        return true;
     }
 
     /**
