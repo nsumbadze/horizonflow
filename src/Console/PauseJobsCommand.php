@@ -42,6 +42,10 @@ class PauseJobsCommand extends Command
 
         $this->components->info("Paused [{$target->key()}]: {$result['parked_now']} waiting job(s) parked.");
 
+        if ($result['parked_now'] === 0) {
+            $this->components->warn("No waiting job matched [{$target->key()}]. If that is unexpected, check the name; jobs that match are still parked when a worker picks them up.");
+        }
+
         if ($result['truncated']) {
             $this->components->warn("Only the first {$result['scanned']} pending jobs were checked; the rest are parked as workers reach them.");
         }
