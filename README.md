@@ -112,20 +112,24 @@ Live-flow behaviour is configured via `config/horizonxflow.php`:
 | `GET /horizon/api/flow/runs`           | The runs that are currently cancelled, with their counters and expiry. |
 | `POST /horizon/api/flow/runs/cancel`   | Cancel a whole run, by `group` or by a `job` that belongs to it. |
 | `POST /horizon/api/flow/runs/release`  | Lift a run cancellation. |
-| `GET /horizon/api/jobs/{id}/run`       | The run a job belongs to, and whether that run is cancelled. |
+| `GET /horizon/api/jobs/{id}/run`       | The run and class a job belongs to, and whether either is cancelled or paused. |
+| `GET /horizon/api/flow/pauses`         | The classes and runs that are currently paused, with their parked counts. |
+| `POST /horizon/api/flow/pauses`        | Pause a class or run, by `type` (`class` or `run`) and `value`, or by a `job` that belongs to it. |
+| `POST /horizon/api/flow/pauses/resume` | Resume a paused class or run, putting its parked jobs back on their queues. |
+| `POST /horizon/api/flow/pauses/remove` | Remove every waiting and parked job of a class or run. |
 
 ### Abilities
 
 - `viewHorizon` — required to enter the dashboard (existing Horizon gate).
-- `controlHorizon` — required for mutation endpoints (`POST /jobs/retry/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/dispatch`, `POST /flow/queues/{action}`, `POST /flow/runs/{action}`, `POST /masters/{action}`, `POST /supervisors/{name}/{action}`) and for the reads that back them: `GET /jobs/failed/{id}/parameters`, `GET /jobs/dispatchable`, `GET /jobs/dispatchable/parameters`, `GET /jobs/{id}/run`, and `GET /flow/runs`. When the gate is undefined, mutations are only allowed in `local` and `testing` environments; everywhere else, define the gate in `HorizonApplicationServiceProvider::gate()` to enable destructive actions for a trusted subset of users.
+- `controlHorizon` — required for mutation endpoints (`POST /jobs/retry/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/dispatch`, `POST /flow/queues/{action}`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, `POST /masters/{action}`, `POST /supervisors/{name}/{action}`) and for the reads that back them: `GET /jobs/failed/{id}/parameters`, `GET /jobs/dispatchable`, `GET /jobs/dispatchable/parameters`, `GET /jobs/{id}/run`, `GET /flow/runs`, and `GET /flow/pauses`. When the gate is undefined, mutations are only allowed in `local` and `testing` environments; everywhere else, define the gate in `HorizonApplicationServiceProvider::gate()` to enable destructive actions for a trusted subset of users.
 
-**Dispatching a job and cancelling a run do not accept the environment fallback.** They run or stop application code, so `controlHorizon` must be defined and must pass, whatever `APP_ENV` says — an application deployed with `APP_ENV=local` would otherwise hand both to anyone who can reach the dashboard. With the gate undefined those routes answer `403` and name the gate in the response; the dashboard hides the controls rather than offering something that cannot work. Set `dispatch.enabled` to `false` to remove dispatch entirely.
+**Dispatching a job, cancelling a run, and pausing or removing a class or run do not accept the environment fallback.** They run or stop application code, so `controlHorizon` must be defined and must pass, whatever `APP_ENV` says — an application deployed with `APP_ENV=local` would otherwise hand both to anyone who can reach the dashboard. With the gate undefined those routes answer `403` and name the gate in the response; the dashboard hides the controls rather than offering something that cannot work. Set `dispatch.enabled` to `false` to remove dispatch entirely.
 
 | Ability | Covers |
 | ------- | ------ |
 | `viewHorizon` | Entering the dashboard. |
 | `controlHorizon` *(environment fallback applies)* | Retry, cancel one job, pause/resume queues and supervisors. |
-| `controlHorizon` *(required, no fallback)* | `POST /jobs/dispatch`, `POST /flow/runs/{action}`, and the reads that back them. |
+| `controlHorizon` *(required, no fallback)* | `POST /jobs/dispatch`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, and the reads that back them. |
 
 ### Environment Variables
 
@@ -242,6 +246,33 @@ The two registry lookups a worker makes fail in deliberately different direction
 - **Is *this* run cancelled?** Only reached for a job that belongs to a run while some run is already cancelled, having just read the registry successfully. Failing there is a genuine anomaly, so the job is held back for a later attempt instead of run. An operator asked for this work to stop, and a deferred job is recoverable in a way that work already performed is not. Set `cancellation.on_lookup_failure` to `run` to prefer availability instead.
 
 Neither failure is swallowed — both are reported through the application's exception handler, so a persistent blind spot is visible rather than silent.
+
+### Pausing a class or run
+
+Pausing a queue stops everything on it, and cancelling a run throws its work away. Pausing a **class** or a **run** sits between the two: it holds back only that work and lets you pick it up again later, while every other job on the same queue keeps running.
+
+- **A class** is every job of one class, such as `App\Jobs\FetchCitrusPageJob`. It needs nothing from the job.
+- **A run** is every job carrying one `cancellationGroup()` key, such as `citrus-sync:42`. It needs the job to declare a group, as above, and leaves other runs of the same class alone.
+
+Pause from the Inspector (**pause** on a job class, on a pending job, or **pause run** on a job's run panel), or from the command line:
+
+```bash
+php artisan horizon:pause-jobs --class="App\Jobs\FetchCitrusPageJob"
+php artisan horizon:pause-jobs --run=citrus-sync:42
+
+php artisan horizon:resume-jobs --run=citrus-sync:42
+```
+
+Paused jobs are **parked**, not released:
+
+- **Waiting jobs are parked now.** Matching ready and delayed jobs move from the queue into a parking list beside it, in one atomic step.
+- **Jobs that arrive later are parked at pickup.** A worker that reserves a job of a paused class or run parks it before `handle()` runs. The original payload is parked, so the attempt is not spent and `tries` is never exhausted by a long pause. This is what holds a self-chained walk: page 6 may still be running, but page 7 waits.
+- **A running job finishes.** Pausing never interrupts `handle()`; anything the job dispatches is parked.
+- **Resuming puts everything back.** Parked jobs return to their queues in the order they were queued, and a job that was delayed returns to the delayed set with its original release time.
+
+**remove** clears a class or run instead: waiting and parked jobs are removed and retained as cancelled. Removing a run also cancels it, as above, so it cannot re-seed itself. Removing a class does not change whether it is paused; pause it first if a running job would otherwise keep dispatching more.
+
+The pending sweep shares `cancellation.purge_limit` with run cancellation and reports when it hits it; jobs past the limit are still parked as workers reach them. Lookups follow `cancellation.on_lookup_failure` in the same way: an unreadable "is anything paused?" lets work carry on, and an unreadable "is this job paused?" holds the job back.
 
 Queue and job controls currently support Redis queues. Database queues remain observable in Live Flow but do not expose these mutation controls.
 
