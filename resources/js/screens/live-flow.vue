@@ -1363,7 +1363,7 @@
                     target,
                     title: target.type === 'run' ? `Remove the ${target.value} run?` : `Remove every waiting ${this.targetLabel(target)} job?`,
                     text: target.type === 'run'
-                        ? 'Waiting and parked jobs in this run are removed and retained as cancelled. The run is also cancelled, so jobs it dispatches later are dropped until the cancellation lifts.'
+                        ? 'Waiting and parked jobs in this run are removed and retained as cancelled. The run is cancelled in place of its pause, so jobs it dispatches later are dropped until the cancellation lifts.'
                         : 'Waiting and parked jobs of this class are removed and retained as cancelled. A job already running finishes, and anything it dispatches later is queued as usual unless this class is paused.',
                     confirmLabel: 'Remove jobs',
                     dismissLabel: 'Keep them',

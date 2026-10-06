@@ -266,11 +266,11 @@ php artisan horizon:resume-jobs --run=citrus-sync:42
 Paused jobs are **parked**, not released:
 
 - **Waiting jobs are parked now.** Matching ready and delayed jobs move from the queue into a parking list beside it, in one atomic step.
-- **Jobs that arrive later are parked at pickup.** A worker that reserves a job of a paused class or run parks it before `handle()` runs. The original payload is parked, so the attempt is not spent and `tries` is never exhausted by a long pause. This is what holds a self-chained walk: page 6 may still be running, but page 7 waits.
+- **Jobs that arrive later are parked at pickup.** A worker that takes a job of a paused class or run off the queue parks it and moves on to the next job, so a parked job never shows up as processed in the worker's output. The original payload is parked, so the attempt is not spent and `tries` is never exhausted by a long pause. This is what holds a self-chained walk: page 6 may still be running, but page 7 waits.
 - **A running job finishes.** Pausing never interrupts `handle()`; anything the job dispatches is parked.
 - **Resuming puts everything back.** Parked jobs return to their queues in the order they were queued, and a job that was delayed returns to the delayed set with its original release time.
 
-**remove** clears a class or run instead: waiting and parked jobs are removed and retained as cancelled. Removing a run also cancels it, as above, so it cannot re-seed itself. Removing a class does not change whether it is paused; pause it first if a running job would otherwise keep dispatching more.
+**remove** clears a class or run instead: waiting and parked jobs are removed and retained as cancelled. Removing a run also cancels it, as above, so it cannot re-seed itself, and lifts its pause, since the cancellation now holds it. Removing a class does not change whether it is paused; pause it first if a running job would otherwise keep dispatching more.
 
 The pending sweep shares `cancellation.purge_limit` with run cancellation and reports when it hits it; jobs past the limit are still parked as workers reach them. Lookups follow `cancellation.on_lookup_failure` in the same way: an unreadable "is anything paused?" lets work carry on, and an unreadable "is this job paused?" holds the job back.
 
