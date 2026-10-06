@@ -85,6 +85,8 @@
                 releasingRuns: [],
                 selectedJobRun: null,
                 cancellingRun: false,
+                pausedTargets: [],
+                controllingTargets: [],
             };
         },
 
@@ -148,6 +150,7 @@
             this.loadSupervisorControls();
             this.loadDispatchCatalog();
             this.loadCancelledRuns();
+            this.loadPausedTargets();
             this.loadMonitoredTags();
             this.loadIncidents();
             this.startPolling();
@@ -643,6 +646,7 @@
                     setInterval(() => this.shouldPoll() && this.refreshComparison(), 15000),
                     setInterval(() => this.shouldPoll() && this.loadMonitoredTags(), 30000),
                     setInterval(() => this.shouldPoll() && this.loadIncidents(), 10000),
+                    setInterval(() => this.shouldPoll() && this.loadPausedTargets(), 10000),
                 ];
             },
 
@@ -835,6 +839,10 @@
                     this.controlJob(confirmation.job);
                 } else if (confirmation.kind === 'run') {
                     this.cancelRun(confirmation.group);
+                } else if (confirmation.kind === 'pause-target') {
+                    this.controlTarget('pause', confirmation.target);
+                } else if (confirmation.kind === 'remove-target') {
+                    this.controlTarget('remove', confirmation.target);
                 }
             },
 
@@ -1228,6 +1236,125 @@
                     })
                     .finally(() => {
                         this.releasingRuns = this.releasingRuns.filter(item => item !== group);
+                    });
+            },
+
+            /**
+             * Load the classes and runs that are currently paused.
+             */
+            loadPausedTargets() {
+                if (this.isMock) return Promise.resolve();
+
+                return this.$http.get(Horizon.basePath + '/api/flow/pauses')
+                    .then(response => { this.pausedTargets = response.data?.targets ?? []; })
+                    .catch(() => { this.pausedTargets = []; });
+            },
+
+            targetLabel(target) {
+                if (target?.job) return this.shortJobName(target.value ?? 'this job');
+
+                return target?.type === 'class' ? this.shortJobName(target.value) : target?.value;
+            },
+
+            /**
+             * Ask before parking every job of a class or run.
+             */
+            requestTargetPause(target) {
+                if (!target || this.controllingTargets.includes(target.key)) return;
+
+                const subject = target.job
+                    ? `the run or class of ${this.targetLabel(target)}`
+                    : `${target.type === 'class' ? 'every' : 'the whole'} ${this.targetLabel(target)}${target.type === 'run' ? ' run' : ' job'}`;
+
+                this.controlConfirmation = {
+                    kind: 'pause-target',
+                    target,
+                    title: `Pause ${subject}?`,
+                    text: 'Waiting jobs are parked now, and jobs dispatched later are parked as workers reach them. Nothing else on the queue stops, and no attempts are spent. A job already running finishes; anything it dispatches is parked. Resume puts every parked job back where it was, delayed jobs included.',
+                    confirmLabel: 'Pause',
+                    dismissLabel: 'Keep running',
+                    tone: 'warning',
+                };
+            },
+
+            /**
+             * Ask before removing every job of a class or run.
+             */
+            requestTargetRemoval(target) {
+                if (!target || this.controllingTargets.includes(target.key)) return;
+
+                this.controlConfirmation = {
+                    kind: 'remove-target',
+                    target,
+                    title: `Remove every ${this.targetLabel(target)} job?`,
+                    text: target.type === 'run'
+                        ? 'Waiting and parked jobs in this run are removed and retained as cancelled. The run is also cancelled, so jobs it dispatches later are dropped until the cancellation lifts.'
+                        : 'Waiting and parked jobs of this class are removed and retained as cancelled. A job already running finishes, and anything it dispatches later is queued as usual unless this class is paused.',
+                    confirmLabel: 'Remove jobs',
+                    dismissLabel: 'Keep them',
+                    tone: 'danger',
+                };
+            },
+
+            /**
+             * Pause, resume, or remove every job of a class or run.
+             */
+            controlTarget(action, target) {
+                if (!target || !['pause', 'resume', 'remove'].includes(action)) return;
+
+                const key = target.key;
+                if (this.controllingTargets.includes(key)) return;
+
+                const label = this.targetLabel(target);
+
+                if (this.isMock) {
+                    this.showControlNotice('success', `${label} was ${action === 'pause' ? 'paused' : (action === 'resume' ? 'resumed' : 'cleared')} in this demo only.`);
+                    this.recordControlEvent(`mock-target-${key}-${action}`, `${label} ${action}d`, 'Mock visualization only — Redis was not changed.');
+
+                    return Promise.resolve();
+                }
+
+                this.controllingTargets = [...this.controllingTargets, key];
+
+                const body = target.job ? { job: target.job } : { type: target.type, value: target.value };
+                const url = action === 'pause'
+                    ? `${Horizon.basePath}/api/flow/pauses`
+                    : `${Horizon.basePath}/api/flow/pauses/${action}`;
+
+                return this.$http.post(url, body)
+                    .then(response => {
+                        const data = response.data ?? {};
+                        const name = data.type === 'class' ? this.shortJobName(data.value) : (data.value ?? label);
+
+                        if (action === 'pause') {
+                            const parked = Number(data.parked_now ?? 0);
+                            this.showControlNotice('success', `${name} was paused; ${this.formatNumber(parked)} waiting job${parked === 1 ? '' : 's'} parked.`);
+                            this.recordControlEvent(`target-${data.key}-pause`, `${name} paused`, 'Its jobs are parked as workers reach them; the rest of the queue keeps running.');
+                        } else if (action === 'resume') {
+                            const restored = Number(data.restored ?? 0);
+                            this.showControlNotice('success', `${name} was resumed; ${this.formatNumber(restored)} parked job${restored === 1 ? '' : 's'} queued again.`);
+                            this.recordControlEvent(`target-${data.key}-resume`, `${name} resumed`, 'Parked jobs are back on their queues.');
+                        } else {
+                            const removed = Number(data.purged ?? 0) + Number(data.discarded ?? 0);
+                            this.showControlNotice('success', `${this.formatNumber(removed)} ${name} job${removed === 1 ? '' : 's'} removed.`);
+                            this.recordControlEvent(`target-${data.key}-remove`, `${name} removed`, 'Waiting and parked jobs were retained as cancelled.');
+                        }
+
+                        if (data.truncated) {
+                            this.showControlNotice('error', `The pending scan hit its limit — raise cancellation.purge_limit to reach the rest; workers still handle the jobs they pick up.`);
+                        }
+
+                        this.loadPausedTargets();
+                        if (action === 'remove' && data.type === 'run') this.loadCancelledRuns();
+                        if (this.selectedJob) this.loadJobRun(this.selectedJob);
+                        setTimeout(() => this.refreshFlowPeriodically(), 1200);
+                    })
+                    .catch(error => {
+                        const message = error?.response?.data?.message;
+                        this.showControlNotice('error', message || `${label} could not be ${action === 'remove' ? 'removed' : action + 'd'}.`);
+                    })
+                    .finally(() => {
+                        this.controllingTargets = this.controllingTargets.filter(item => item !== key);
                     });
             },
 
@@ -1879,6 +2006,8 @@
                             :can-dispatch="canDispatch"
                             :cancelled-runs="cancelledRuns"
                             :releasing-runs="releasingRuns"
+                            :paused-targets="pausedTargets"
+                            :controlling-targets="controllingTargets"
                             :nodes="graphNodes"
                             :selected-id="selectedId"
                             :mode="flowMode"
@@ -1888,6 +2017,9 @@
                             @resume-queue="queue => controlQueue(queue, 'resume')"
                             @dispatch-to-queue="openDispatch"
                             @release-run="releaseRun"
+                            @pause-target="requestTargetPause"
+                            @resume-target="target => controlTarget('resume', target)"
+                            @remove-target="requestTargetRemoval"
                             @open-failed="openJobModal"
                             @open-activity="selectWorkspaceTab('activity')"
                             @open-graph="flowMode = 'graph'"
@@ -1966,6 +2098,8 @@
             @close="closeJobModal"
             @retry="retryJob"
             @cancel-run="requestRunCancellation"
+            @pause-run="group => requestTargetPause({ type: 'run', value: group, key: `run:${group}` })"
+            @resume-run="target => controlTarget('resume', target)"
         />
     </div>
 </template>
@@ -3012,6 +3146,8 @@
     }
     .lf-job-class:first-of-type,
     .lf-job-row:first-of-type { border-top: none; padding-top: 0; }
+    .lf-job-class > div:first-child { flex: 1; min-width: 0; }
+    .lf-job-class-actions { display: flex; flex: 0 0 auto; gap: 4px; }
     .lf-job-main { flex: 1; min-width: 0; }
     .lf-job-name {
         color: var(--lf-text);
@@ -3730,6 +3866,7 @@
     }
     .lf-run + .lf-modal-actions { padding-top: 0; }
     .lf-run .lf-mini-btn { margin-top: 9px; }
+    .lf-run-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
     /* the ledger */
     .lf-runs {
@@ -3775,6 +3912,21 @@
     }
     .lf-run-figure span { color: var(--lf-dim); font-size: 9px; letter-spacing: .04em; }
     .lf-run-figure-clock b { color: var(--lf-amber); }
+
+    /* paused classes and runs sit beside cancelled runs, in the pause colour */
+    .lf-runs-paused { border-left-color: var(--lf-amber); }
+    .lf-runs-paused .lf-runs-title { color: var(--lf-amber); }
+    .lf-run-kind {
+        margin-right: 4px;
+        color: var(--lf-dim);
+        font-family: inherit;
+        font-size: 8.5px;
+        font-weight: 700;
+        letter-spacing: .08em;
+        text-transform: uppercase;
+    }
+    .lf-run-row-actions { display: flex; align-self: center; gap: 4px; grid-row: 1 / 3; grid-column: 2; }
+    .lf-run-row-actions .lf-mini-btn { margin-top: 0; }
 
     /* dispatch is the constructive pole, so its commit reads as one */
     .lf-dispatch-go {
