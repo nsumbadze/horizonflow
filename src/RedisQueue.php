@@ -169,6 +169,13 @@ class RedisQueue extends BaseQueue
 
         $result = parent::pop($queue, $index);
 
+        // Jobs of a paused class or run are parked as they come off the queue,
+        // before the worker sees them, and the next job is tried instead. The
+        // bound keeps one pop from walking an arbitrarily long paused backlog.
+        for ($parked = 0; $result && $parked < 100 && $this->parkIfPaused($controls, $result); $parked++) {
+            $result = parent::pop($queue, $index);
+        }
+
         if (! $result) {
             return null;
         }
@@ -402,6 +409,35 @@ class RedisQueue extends BaseQueue
             $this->container->make(Dispatcher::class)->dispatch(
                 $event->connection($this->getConnectionName())->queue($queue)
             );
+        }
+    }
+
+    /**
+     * Park a freshly reserved job if its class or run is paused.
+     *
+     * A lookup that fails here leaves the job alone: the ParkPausedJobs
+     * listener checks again before it runs and applies the configured
+     * failure policy there.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    protected function parkIfPaused(?JobControlRepository $controls, $job): bool
+    {
+        if ($controls === null) {
+            return false;
+        }
+
+        try {
+            if (! $controls->anyTargetPaused()) {
+                return false;
+            }
+
+            $payload = $job->payload();
+            $target = is_array($payload) ? $controls->pausedTargetFor($payload) : null;
+
+            return $target !== null && $controls->parkReservedJob($target, $job);
+        } catch (\Throwable) {
+            return false;
         }
     }
 

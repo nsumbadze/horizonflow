@@ -652,8 +652,9 @@ LUA,
     /**
      * Remove every waiting and parked job of a class or run.
      *
-     * A run is also cancelled, so a job still running cannot re-seed it. A
-     * class has no such block: its pause, if any, is left as it was.
+     * A run is also cancelled, so a job still running cannot re-seed it, and
+     * its pause is lifted because the cancellation supersedes it. A class has
+     * no such block: its pause, if any, is left as it was.
      *
      * @return array<string, mixed>
      */
@@ -680,6 +681,18 @@ LUA,
                 }
 
                 $discarded++;
+            }
+        }
+
+        // A run's cancellation now does what the pause did, and more, so the
+        // pause is lifted rather than left standing over an empty bay.
+        if ($target->isRun()) {
+            $this->connection()->hdel(self::PAUSED_TARGETS, $target->key());
+            $this->connection()->del($this->parkedQueuesKey($target));
+
+            if ($discarded > 0 && ($run = $this->cancelledRun($target->value)) !== null) {
+                $run['purged'] = (int) ($run['purged'] ?? 0) + $discarded;
+                $this->writeRun($run);
             }
         }
 

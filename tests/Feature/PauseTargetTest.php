@@ -85,9 +85,11 @@ class PauseTargetTest extends IntegrationTest
         Queue::push(new ChainedRunJob(1));
         Queue::push(new ChainedRunJob(2));
 
-        $this->work(2);
+        $this->work();
 
         $this->assertSame([1], $_SERVER['horizon.run.pages']);
+        $this->assertSame(1, $this->controls()->pausedTarget(JobTarget::run('test-run:1'))['parked']);
+        $this->assertNull($this->controls()->pausedTarget(JobTarget::run('test-run:2')));
     }
 
     public function test_pausing_holds_a_self_chaining_walk_and_resuming_continues_it(): void
@@ -179,6 +181,41 @@ class PauseTargetTest extends IntegrationTest
 
         $this->assertSame(1, $result['purged']);
         $this->assertTrue($this->controls()->runCancelled('test-run:2'));
+    }
+
+    public function test_removing_a_paused_run_lifts_the_pause_and_counts_its_parked_jobs(): void
+    {
+        $this->controls()->pauseTarget(JobTarget::run('test-run:2'));
+        Queue::push(new ChainedRunJob(2));
+        Queue::push(new ChainedRunJob(2, 3));
+        $this->work();
+
+        $result = $this->controls()->removeTarget(JobTarget::run('test-run:2'));
+
+        $this->assertSame(2, $result['discarded']);
+        $this->assertFalse($result['paused']);
+        $this->assertSame([], $this->controls()->pausedTargets());
+        $this->assertSame(2, $this->controls()->cancelledRun('test-run:2')['purged']);
+    }
+
+    public function test_parked_jobs_never_reach_the_worker_so_the_next_job_runs_instead(): void
+    {
+        $this->controls()->pauseTarget(JobTarget::run('test-run:2'));
+
+        Queue::push(new ChainedRunJob(2));
+        Queue::push(new ChainedRunJob(2, 3));
+        Queue::push(new ChainedRunJob(7));
+
+        $processing = [];
+        \Illuminate\Support\Facades\Event::listen(\Illuminate\Queue\Events\JobProcessing::class, function ($event) use (&$processing) {
+            $processing[] = $event->job->resolveName();
+        });
+
+        $this->work();
+
+        $this->assertSame([1], $_SERVER['horizon.run.pages']);
+        $this->assertCount(1, $processing);
+        $this->assertSame(2, $this->controls()->pausedTarget(JobTarget::run('test-run:2'))['parked']);
     }
 
     public function test_a_job_is_held_back_when_its_pause_cannot_be_read(): void
