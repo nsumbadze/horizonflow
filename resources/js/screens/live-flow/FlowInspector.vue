@@ -96,6 +96,7 @@
                     { key: 'all', label: 'All', count: this.jobSearchMatches.length },
                     { key: 'pending', label: 'Pending', count: counts.pending ?? 0 },
                     { key: 'reserved', label: 'Running', count: counts.reserved ?? 0 },
+                    { key: 'paused', label: 'Parked', count: counts.paused ?? 0 },
                     { key: 'completed', label: 'Succeeded', count: counts.completed ?? 0 },
                     { key: 'failed', label: 'Failed', count: counts.failed ?? 0 },
                 ].filter(filter => filter.key === 'all' || filter.count > 0);
@@ -152,6 +153,7 @@
             stateLabel(state) {
                 return {
                     reserved: 'Running',
+                    paused: 'Parked',
                     cancellation_requested: 'Cancel requested',
                     cancelled: 'Cancelled',
                     completed: 'Succeeded',
@@ -164,6 +166,7 @@
                 return {
                     pending: 'queued',
                     reserved: 'started',
+                    paused: 'queued',
                     cancellation_requested: 'cancel requested',
                     cancelled: 'cancelled',
                     completed: 'finished',
@@ -314,33 +317,34 @@
 
             <div class="lf-insp-sec lf-insp-sec-classes" v-if="inspector.jobClass">
                 <div class="lf-insp-sec-title">Class Breakdown</div>
-                <div class="lf-job-class">
+                <div class="lf-job-class" :class="{ 'lf-job-class-paused': pausedClass(inspector.jobClass.name) }">
                     <div>
                         <div class="lf-job-name">{{ shortJobName(inspector.jobClass.name) }}</div>
+                        <div class="lf-job-held" v-if="pausedClass(inspector.jobClass.name)">Class paused</div>
                         <div class="lf-job-sub">{{ jobCounts(inspector.jobClass) }}</div>
                     </div>
                     <span class="lf-job-fail" v-if="Number(inspector.jobClass.failed ?? 0) > 0">{{ formatNumber(inspector.jobClass.failed) }} failed</span>
                     <div class="lf-job-class-actions" v-if="canControlTargets()">
                         <button
-                            v-if="!pausedClass(inspector.jobClass.name)"
-                            class="lf-mini-btn"
-                            type="button"
-                            :disabled="isControllingTarget(classTarget(inspector.jobClass.name).key)"
-                            title="Park every waiting job of this class; other classes keep running"
-                            @click="$emit('pause-target', classTarget(inspector.jobClass.name))"
-                        >pause</button>
-                        <button
-                            v-else
+                            v-if="pausedClass(inspector.jobClass.name)"
                             class="lf-mini-btn lf-mini-btn-safe"
                             type="button"
                             :disabled="isControllingTarget(classTarget(inspector.jobClass.name).key)"
                             @click="$emit('resume-target', pausedClass(inspector.jobClass.name))"
                         >resume</button>
                         <button
+                            v-else
+                            class="lf-mini-btn"
+                            type="button"
+                            :disabled="isControllingTarget(classTarget(inspector.jobClass.name).key)"
+                            :aria-label="`Pause every ${shortJobName(inspector.jobClass.name)} job`"
+                            @click="$emit('pause-target', classTarget(inspector.jobClass.name))"
+                        >pause</button>
+                        <button
                             class="lf-mini-btn lf-mini-btn-danger"
                             type="button"
                             :disabled="isControllingTarget(classTarget(inspector.jobClass.name).key)"
-                            title="Remove every waiting job of this class"
+                            :aria-label="`Remove every waiting ${shortJobName(inspector.jobClass.name)} job`"
                             @click="$emit('remove-target', classTarget(inspector.jobClass.name))"
                         >remove</button>
                     </div>
@@ -349,33 +353,39 @@
 
             <div class="lf-insp-sec lf-insp-sec-classes" v-if="inspector.queue && !inspector.jobClass">
                 <div class="lf-insp-sec-title">Job Classes</div>
-                <div class="lf-job-class" v-for="jobClass in inspector.jobClasses" :key="jobClass.name">
+                <div
+                    class="lf-job-class"
+                    :class="{ 'lf-job-class-paused': pausedClass(jobClass.name) }"
+                    v-for="jobClass in inspector.jobClasses"
+                    :key="jobClass.name"
+                >
                     <div>
                         <div class="lf-job-name">{{ shortJobName(jobClass.name) }}</div>
+                        <div class="lf-job-held" v-if="pausedClass(jobClass.name)">Class paused</div>
                         <div class="lf-job-sub">{{ jobCounts(jobClass) }}</div>
                     </div>
                     <span class="lf-job-fail" v-if="Number(jobClass.failed ?? 0) > 0">{{ formatNumber(jobClass.failed) }} failed</span>
                     <div class="lf-job-class-actions" v-if="canControlTargets()">
                         <button
-                            v-if="!pausedClass(jobClass.name)"
-                            class="lf-mini-btn"
-                            type="button"
-                            :disabled="isControllingTarget(classTarget(jobClass.name).key)"
-                            title="Park every waiting job of this class; other classes keep running"
-                            @click="$emit('pause-target', classTarget(jobClass.name))"
-                        >pause</button>
-                        <button
-                            v-else
+                            v-if="pausedClass(jobClass.name)"
                             class="lf-mini-btn lf-mini-btn-safe"
                             type="button"
                             :disabled="isControllingTarget(classTarget(jobClass.name).key)"
                             @click="$emit('resume-target', pausedClass(jobClass.name))"
                         >resume</button>
                         <button
+                            v-else
+                            class="lf-mini-btn"
+                            type="button"
+                            :disabled="isControllingTarget(classTarget(jobClass.name).key)"
+                            :aria-label="`Pause every ${shortJobName(jobClass.name)} job`"
+                            @click="$emit('pause-target', classTarget(jobClass.name))"
+                        >pause</button>
+                        <button
                             class="lf-mini-btn lf-mini-btn-danger"
                             type="button"
                             :disabled="isControllingTarget(classTarget(jobClass.name).key)"
-                            title="Remove every waiting job of this class"
+                            :aria-label="`Remove every waiting ${shortJobName(jobClass.name)} job`"
                             @click="$emit('remove-target', classTarget(jobClass.name))"
                         >remove</button>
                     </div>
@@ -452,9 +462,9 @@
                             type="button"
                             v-if="job.status === 'pending' && canControlTargets()"
                             :disabled="isControllingTarget(`job:${job.id}`)"
-                            title="Pause this job's run, or its class if it declares no run"
+                            :aria-label="`Pause jobs like ${shortJobName(job.name)}`"
                             @click="$emit('pause-target', { job: job.id, key: `job:${job.id}`, value: job.name })"
-                        >pause</button>
+                        >pause…</button>
                         <button
                             class="lf-mini-btn lf-mini-btn-danger"
                             type="button"
