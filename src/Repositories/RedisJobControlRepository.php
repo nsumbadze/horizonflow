@@ -6,7 +6,9 @@ use Carbon\Carbon;
 use Illuminate\Contracts\Redis\Factory as RedisFactory;
 use Illuminate\Queue\QueueManager;
 use Laravel\Horizon\Contracts\JobControlRepository;
+use Illuminate\Queue\Jobs\RedisJob;
 use Laravel\Horizon\JobRunInspector;
+use Laravel\Horizon\JobTarget;
 use Laravel\Horizon\RedisQueue;
 
 class RedisJobControlRepository implements JobControlRepository
@@ -20,6 +22,11 @@ class RedisJobControlRepository implements JobControlRepository
      * Redis hash containing cancelled-run metadata, keyed by group.
      */
     protected const CANCELLED_RUNS = 'cancelled_runs';
+
+    /**
+     * Redis hash containing paused class and run metadata, keyed by target.
+     */
+    protected const PAUSED_TARGETS = 'paused_targets';
 
     /**
      * Create a new Redis job control repository.
@@ -505,18 +512,59 @@ LUA,
      */
     protected function purgeRun(string $group, ?string $operator): array
     {
+        return $this->purgeTarget(JobTarget::run($group), $operator);
+    }
+
+    /**
+     * Remove the pending jobs that belong to the given target.
+     *
+     * @return array{purged: int, scanned: int, truncated: bool}
+     */
+    protected function purgeTarget(JobTarget $target, ?string $operator): array
+    {
+        $sweep = $this->sweepPending($target, function (string $id, array $job) use ($operator) {
+            if (! $this->removePendingPayload($job)) {
+                return false;
+            }
+
+            $this->markCancelled($id, $operator);
+
+            return true;
+        });
+
+        return [
+            'purged' => $sweep['matched'],
+            'scanned' => $sweep['scanned'],
+            'truncated' => $sweep['truncated'],
+        ];
+    }
+
+    /**
+     * Apply the given callback to each pending job that belongs to a target.
+     *
+     * At most `cancellation.purge_limit` pending jobs are walked, and the
+     * result says when that limit was reached rather than claiming a clean
+     * sweep.
+     *
+     * @param  callable(string, array<string, string|null>): bool  $callback
+     * @return array{matched: int, scanned: int, truncated: bool}
+     */
+    protected function sweepPending(JobTarget $target, callable $callback): array
+    {
         $limit = max(0, (int) config('horizonxflow.cancellation.purge_limit', 5000));
 
         if ($limit === 0) {
-            return ['purged' => 0, 'scanned' => 0, 'truncated' => false];
+            return ['matched' => 0, 'scanned' => 0, 'truncated' => false];
         }
 
         $ids = $this->connection()->zrange('pending_jobs', 0, $limit - 1);
         $ids = is_array($ids) ? $ids : [];
 
-        $purged = 0;
+        $matched = 0;
 
-        foreach ($ids as $id) {
+        // The index is newest first. Walk it oldest first so parked jobs keep
+        // the order they were queued in.
+        foreach (array_reverse($ids) as $id) {
             $id = (string) $id;
             $job = $this->job($id);
 
@@ -526,21 +574,405 @@ LUA,
 
             $payload = json_decode((string) ($job['payload'] ?? ''), true);
 
-            if (! is_array($payload) || $this->runs->groupForPayload($payload) !== $group) {
+            if (! is_array($payload) || ! $target->matches($payload, $this->runs)) {
                 continue;
             }
 
-            if ($this->removePendingPayload($job)) {
-                $this->markCancelled($id, $operator);
-                $purged++;
+            if ($callback($id, $job)) {
+                $matched++;
             }
         }
 
         return [
-            'purged' => $purged,
+            'matched' => $matched,
             'scanned' => count($ids),
             'truncated' => count($ids) >= $limit,
         ];
+    }
+
+    /**
+     * Pause every job of a class or run, parking the ones already waiting.
+     *
+     * The pause is written before anything is parked, so a job dispatched
+     * while the sweep is walking the pending index is still parked when a
+     * worker picks it up.
+     *
+     * @return array<string, mixed>
+     */
+    public function pauseTarget(JobTarget $target, ?string $operator = null): array
+    {
+        $this->connection()->hsetnx(
+            self::PAUSED_TARGETS,
+            $target->key(),
+            json_encode(array_merge($target->toArray(), [
+                'paused_at' => $this->now(),
+                'paused_by' => $operator,
+            ]), JSON_THROW_ON_ERROR)
+        );
+
+        $sweep = $this->sweepPending($target, function (string $id, array $job) use ($target) {
+            return $this->parkPendingPayload($target, $id, $job);
+        });
+
+        return array_merge($this->pausedTarget($target) ?? $target->toArray(), [
+            'parked_now' => $sweep['matched'],
+            'scanned' => $sweep['scanned'],
+            'truncated' => $sweep['truncated'],
+        ]);
+    }
+
+    /**
+     * Resume a paused target, putting its parked jobs back on their queues.
+     *
+     * The pause is lifted first so nothing new is parked behind the resume. A
+     * worker that read the pause just before it was lifted re-checks after
+     * parking and resumes its own queue, so no job is stranded.
+     *
+     * @return array<string, mixed>
+     */
+    public function resumeTarget(JobTarget $target): array
+    {
+        $resumed = (bool) $this->connection()->hdel(self::PAUSED_TARGETS, $target->key());
+
+        $restored = 0;
+
+        foreach ($this->parkedQueues($target) as [$connection, $queue]) {
+            $restored += count($this->unparkQueue($target, $connection, $queue));
+        }
+
+        $this->connection()->del($this->parkedQueuesKey($target));
+
+        return array_merge($target->toArray(), [
+            'action' => 'resumed',
+            'resumed' => $resumed,
+            'restored' => $restored,
+        ]);
+    }
+
+    /**
+     * Remove every waiting and parked job of a class or run.
+     *
+     * A run is also cancelled, so a job still running cannot re-seed it. A
+     * class has no such block: its pause, if any, is left as it was.
+     *
+     * @return array<string, mixed>
+     */
+    public function removeTarget(JobTarget $target, ?string $operator = null): array
+    {
+        $purge = $target->isRun()
+            ? $this->cancelRun($target->value, $operator)
+            : $this->purgeTarget($target, $operator);
+
+        $discarded = 0;
+
+        foreach ($this->parkedQueues($target) as [$connection, $queue]) {
+            $redisQueue = $this->redisQueue($connection, $queue);
+
+            if ($redisQueue === null) {
+                continue;
+            }
+
+            foreach ($redisQueue->discardParked($queue, $target->hash()) as $payload) {
+                $id = json_decode($payload, true)['id'] ?? null;
+
+                if (is_string($id) && preg_match('/\A[A-Za-z0-9-]{1,128}\z/', $id)) {
+                    $this->markCancelled($id, $operator);
+                }
+
+                $discarded++;
+            }
+        }
+
+        return array_merge($target->toArray(), [
+            'action' => 'removed',
+            'purged' => (int) ($purge['purged_now'] ?? $purge['purged']),
+            'discarded' => $discarded,
+            'scanned' => $purge['scanned'],
+            'truncated' => $purge['truncated'],
+            'paused' => $this->pausedTarget($target) !== null,
+        ]);
+    }
+
+    /**
+     * Get the pause metadata for a target.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function pausedTarget(JobTarget $target): ?array
+    {
+        $value = $this->connection()->hget(self::PAUSED_TARGETS, $target->key());
+
+        $metadata = is_string($value) ? json_decode($value, true) : null;
+
+        return is_array($metadata) ? $this->withParkedCounts($target, $metadata) : null;
+    }
+
+    /**
+     * Get every paused target.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function pausedTargets(): array
+    {
+        $paused = [];
+
+        foreach ($this->pausedEntries() as $key => $metadata) {
+            $target = JobTarget::fromKey($key);
+
+            if ($target !== null) {
+                $paused[] = $this->withParkedCounts($target, $metadata);
+            }
+        }
+
+        usort($paused, fn ($a, $b) => ($b['paused_at'] ?? 0) <=> ($a['paused_at'] ?? 0));
+
+        return $paused;
+    }
+
+    /**
+     * Determine whether any target is currently paused.
+     */
+    public function anyTargetPaused(): bool
+    {
+        return (int) $this->connection()->hlen(self::PAUSED_TARGETS) > 0;
+    }
+
+    /**
+     * Get the paused target the job in the given payload belongs to.
+     *
+     * Classes are checked first because that needs nothing but the payload's
+     * JSON. A run is only read, by unserializing the command, when some run
+     * is actually paused.
+     *
+     * @param  array<string, mixed>  $payload
+     */
+    public function pausedTargetFor(array $payload): ?JobTarget
+    {
+        $keys = $this->connection()->hkeys(self::PAUSED_TARGETS);
+        $keys = is_array($keys) ? array_flip(array_map('strval', $keys)) : [];
+
+        if ($keys === []) {
+            return null;
+        }
+
+        $class = JobTarget::classOf($payload);
+
+        if ($class !== null && isset($keys[JobTarget::forClass($class)->key()])) {
+            return JobTarget::forClass($class);
+        }
+
+        foreach (array_keys($keys) as $key) {
+            if (str_starts_with((string) $key, JobTarget::RUN_TYPE.':')) {
+                $group = $this->runs->groupForPayload($payload);
+
+                return $group !== null && isset($keys[JobTarget::run($group)->key()])
+                    ? JobTarget::run($group)
+                    : null;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Park a reserved job of a paused target instead of running it.
+     *
+     * @param  \Illuminate\Contracts\Queue\Job  $job
+     */
+    public function parkReservedJob(JobTarget $target, $job): bool
+    {
+        if (! $job instanceof RedisJob) {
+            return false;
+        }
+
+        $connection = (string) $job->getConnectionName();
+        $queue = (string) $job->getQueue();
+        $redisQueue = $this->redisQueue($connection, $queue);
+
+        if ($redisQueue === null) {
+            return false;
+        }
+
+        // The queue is recorded before anything is parked in it, so a resume
+        // that runs at any point from here on knows to look there.
+        $this->rememberParkedQueue($target, $connection, $queue);
+
+        if (! $redisQueue->parkReserved($job, $target->hash())) {
+            return false;
+        }
+
+        $id = $job->getJobId();
+
+        if (is_string($id) && preg_match('/\A[A-Za-z0-9-]{1,128}\z/', $id)) {
+            $this->markParked($id);
+        }
+
+        // A resume may have lifted the pause after this worker read it. If
+        // so, nothing will come back for this job, so put it back now.
+        if (! $this->connection()->hexists(self::PAUSED_TARGETS, $target->key())) {
+            $this->unparkQueue($target, $connection, $queue);
+        }
+
+        return true;
+    }
+
+    /**
+     * Move a pending job into its target's parking list.
+     *
+     * @param  array<string, string|null>  $job
+     */
+    protected function parkPendingPayload(JobTarget $target, string $id, array $job): bool
+    {
+        $connection = (string) ($job['connection'] ?? '');
+        $queue = (string) ($job['queue'] ?? '');
+        $payload = $job['payload'] ?? null;
+        $redisQueue = $this->redisQueue($connection, $queue);
+
+        if ($redisQueue === null || ! is_string($payload) || $payload === '') {
+            return false;
+        }
+
+        $this->rememberParkedQueue($target, $connection, $queue);
+
+        if (! $redisQueue->parkPending($queue, $payload, $target->hash())) {
+            return false;
+        }
+
+        $this->markParked($id);
+
+        return true;
+    }
+
+    /**
+     * Put every job parked in one queue for a target back onto that queue.
+     *
+     * @return array<int, string>
+     */
+    protected function unparkQueue(JobTarget $target, string $connection, string $queue): array
+    {
+        return $this->redisQueue($connection, $queue)?->unpark($queue, $target->hash()) ?? [];
+    }
+
+    /**
+     * Mark a job as parked, keeping its metadata for as long as it waits.
+     */
+    protected function markParked(string $id): void
+    {
+        $this->connection()->eval(
+            <<<'LUA'
+                if redis.call('exists', KEYS[1]) == 0 then
+                    return 0
+                end
+
+                redis.call('hset', KEYS[1], 'status', 'paused', 'paused_at', ARGV[1], 'updated_at', ARGV[1])
+                redis.call('persist', KEYS[1])
+
+                return 1
+LUA,
+            1,
+            $id,
+            str_replace(',', '.', microtime(true))
+        );
+    }
+
+    /**
+     * Add the parked-job counts to a target's pause metadata.
+     *
+     * @param  array<string, mixed>  $metadata
+     * @return array<string, mixed>
+     */
+    protected function withParkedCounts(JobTarget $target, array $metadata): array
+    {
+        $queues = [];
+        $parked = 0;
+
+        foreach ($this->parkedQueues($target) as [$connection, $queue]) {
+            $size = $this->redisQueue($connection, $queue)?->parkedSize($queue, $target->hash()) ?? 0;
+
+            $queues[] = ['connection' => $connection, 'queue' => $queue, 'parked' => $size];
+            $parked += $size;
+        }
+
+        return array_merge($metadata, $target->toArray(), [
+            'parked' => $parked,
+            'queues' => $queues,
+        ]);
+    }
+
+    /**
+     * Get the raw pause entries, keyed by target.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    protected function pausedEntries(): array
+    {
+        $entries = $this->connection()->hgetall(self::PAUSED_TARGETS);
+        $entries = is_array($entries) ? $entries : [];
+
+        $paused = [];
+
+        foreach ($entries as $key => $value) {
+            $metadata = is_string($value) ? json_decode($value, true) : null;
+
+            if (is_array($metadata)) {
+                $paused[(string) $key] = $metadata;
+            }
+        }
+
+        return $paused;
+    }
+
+    /**
+     * Record that a target has jobs parked in the given queue.
+     */
+    protected function rememberParkedQueue(JobTarget $target, string $connection, string $queue): void
+    {
+        $this->connection()->sadd($this->parkedQueuesKey($target), $connection.'|'.$queue);
+    }
+
+    /**
+     * Get every queue a target has jobs parked in.
+     *
+     * @return array<int, array{0: string, 1: string}>
+     */
+    protected function parkedQueues(JobTarget $target): array
+    {
+        $members = $this->connection()->smembers($this->parkedQueuesKey($target));
+        $members = is_array($members) ? $members : [];
+
+        $queues = [];
+
+        foreach ($members as $member) {
+            $parts = explode('|', (string) $member, 2);
+
+            if (count($parts) === 2) {
+                $queues[] = $parts;
+            }
+        }
+
+        sort($queues);
+
+        return $queues;
+    }
+
+    protected function parkedQueuesKey(JobTarget $target): string
+    {
+        return 'paused_target:'.$target->hash().':queues';
+    }
+
+    /**
+     * Get the Horizon Redis queue behind a configured connection, if any.
+     */
+    protected function redisQueue(string $connection, string $queue): ?RedisQueue
+    {
+        try {
+            $this->validateQueue($connection, $queue);
+            $redisQueue = $this->queues->connection($connection);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return $redisQueue instanceof RedisQueue ? $redisQueue : null;
     }
 
     /**

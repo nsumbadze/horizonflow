@@ -24,6 +24,13 @@ class RedisQueue extends BaseQueue
     protected $lastPushed;
 
     /**
+     * Reserved jobs that were parked rather than finished.
+     *
+     * @var \WeakMap<\Illuminate\Queue\Jobs\RedisJob, bool>|null
+     */
+    protected $parkedJobs;
+
+    /**
      * Get the number of queue jobs that are ready to process.
      *
      * @param  string|null  $queue
@@ -201,6 +208,134 @@ class RedisQueue extends BaseQueue
     }
 
     /**
+     * Atomically move an exact payload from the queue into a parking list.
+     */
+    public function parkPending(string $queue, string $payload, string $parking): bool
+    {
+        $key = $this->queueKey($queue);
+
+        return (int) $this->getConnection()->eval(
+            LuaScripts::parkPending(),
+            4,
+            $key,
+            $key.':delayed',
+            $key.':notify',
+            $this->parkingKey($queue, $parking),
+            $payload
+        ) > 0;
+    }
+
+    /**
+     * Move a reserved job into a parking list instead of running it.
+     *
+     * The original payload is parked, so the attempt this reservation counted
+     * is given back. The job is then marked deleted for the worker without
+     * being recorded as completed.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    public function parkReserved($job, string $parking): bool
+    {
+        $queue = (string) $job->getQueue();
+        $key = $this->queueKey($queue);
+
+        $parked = (int) $this->getConnection()->eval(
+            LuaScripts::parkReserved(),
+            2,
+            $key.':reserved',
+            $this->parkingKey($queue, $parking),
+            $job->getReservedJob(),
+            $job->getRawBody()
+        ) > 0;
+
+        if ($parked) {
+            $this->parkedJobs ??= new \WeakMap;
+            $this->parkedJobs[$job] = true;
+
+            $job->delete();
+        }
+
+        return $parked;
+    }
+
+    /**
+     * Move every job in a parking list back onto the queue.
+     *
+     * @return array<int, string>
+     */
+    public function unpark(string $queue, string $parking): array
+    {
+        $key = $this->queueKey($queue);
+
+        $payloads = $this->getConnection()->eval(
+            LuaScripts::unparkAll(),
+            4,
+            $key,
+            $key.':delayed',
+            $key.':notify',
+            $this->parkingKey($queue, $parking)
+        );
+
+        $payloads = is_array($payloads) ? array_values(array_filter($payloads, 'is_string')) : [];
+
+        foreach ($payloads as $payload) {
+            $this->event($this->getQueue($queue), new JobPending($payload));
+        }
+
+        return $payloads;
+    }
+
+    /**
+     * Remove and return every job in a parking list without queueing it.
+     *
+     * @return array<int, string>
+     */
+    public function discardParked(string $queue, string $parking): array
+    {
+        $key = $this->parkingKey($queue, $parking);
+        $entries = [];
+
+        while (is_string($entry = $this->getConnection()->lpop($key))) {
+            $job = json_decode($entry, true);
+
+            if (is_array($job) && is_string($job['payload'] ?? null)) {
+                $entries[] = $job['payload'];
+            }
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Get the number of jobs in a parking list.
+     */
+    public function parkedSize(string $queue, string $parking): int
+    {
+        return (int) $this->getConnection()->llen($this->parkingKey($queue, $parking));
+    }
+
+    /**
+     * Get the parking list key for the given queue.
+     *
+     * It shares the queue key's hash tag, so it lives in the same cluster slot
+     * as the ready list it moves jobs to and from.
+     */
+    protected function parkingKey(string $queue, string $parking): string
+    {
+        return $this->queueKey($queue).':parked:'.$parking;
+    }
+
+    /**
+     * Get the Redis key of the given queue.
+     */
+    protected function queueKey(?string $queue): string
+    {
+        return method_exists(parent::class, 'getQueueRedisKey')
+            ? $this->getQueueRedisKey($queue)
+            : $this->getQueue($queue);
+    }
+
+    /**
      * Migrate the delayed jobs that are ready to the regular queue.
      *
      * @param  string  $from
@@ -226,6 +361,12 @@ class RedisQueue extends BaseQueue
     public function deleteReserved($queue, $job)
     {
         parent::deleteReserved($queue, $job);
+
+        if (isset($this->parkedJobs[$job])) {
+            unset($this->parkedJobs[$job]);
+
+            return;
+        }
 
         $this->event($this->getQueue($queue), new JobDeleted($job, $job->getReservedJob()));
     }

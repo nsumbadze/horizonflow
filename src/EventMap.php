@@ -38,6 +38,7 @@ trait EventMap
 
         \Illuminate\Queue\Events\JobProcessing::class => [
             Listeners\DropCancelledRunJobs::class,
+            Listeners\ParkPausedJobs::class,
         ],
 
         \Illuminate\Queue\Events\JobExceptionOccurred::class => [
