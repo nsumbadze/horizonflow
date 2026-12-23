@@ -43,7 +43,7 @@
         "predis/predis": "^1.1|^2.0|^3.0"
     },
     "replace": {
-        "laravel/horizon": "^5.0"
+        "laravel/horizon": "5.52.0"
     },
     "suggest": {
         "ext-redis": "Required to use the Redis PHP driver.",
