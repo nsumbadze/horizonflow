@@ -54,6 +54,9 @@
 
                             this.retrying = false;
                         }, 3000);
+                    })
+                    .catch(() => {
+                        this.retrying = false;
                     });
             },
 
