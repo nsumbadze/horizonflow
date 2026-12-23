@@ -85,6 +85,8 @@
                 releasingRuns: [],
                 selectedJobRun: null,
                 cancellingRun: false,
+                pausedTargets: [],
+                controllingTargets: [],
             };
         },
 
@@ -148,6 +150,7 @@
             this.loadSupervisorControls();
             this.loadDispatchCatalog();
             this.loadCancelledRuns();
+            this.loadPausedTargets();
             this.loadMonitoredTags();
             this.loadIncidents();
             this.startPolling();
@@ -643,6 +646,7 @@
                     setInterval(() => this.shouldPoll() && this.refreshComparison(), 15000),
                     setInterval(() => this.shouldPoll() && this.loadMonitoredTags(), 30000),
                     setInterval(() => this.shouldPoll() && this.loadIncidents(), 10000),
+                    setInterval(() => this.shouldPoll() && this.loadPausedTargets(), 10000),
                 ];
             },
 
@@ -835,6 +839,11 @@
                     this.controlJob(confirmation.job);
                 } else if (confirmation.kind === 'run') {
                     this.cancelRun(confirmation.group);
+                } else if (confirmation.kind === 'pause-target') {
+                    const scope = confirmation.scopes?.find(item => item.key === confirmation.scope);
+                    this.controlTarget('pause', scope?.target ?? confirmation.target);
+                } else if (confirmation.kind === 'remove-target') {
+                    this.controlTarget('remove', confirmation.target);
                 }
             },
 
@@ -1228,6 +1237,199 @@
                     })
                     .finally(() => {
                         this.releasingRuns = this.releasingRuns.filter(item => item !== group);
+                    });
+            },
+
+            /**
+             * Load the classes and runs that are currently paused.
+             */
+            loadPausedTargets() {
+                if (this.isMock) return Promise.resolve();
+
+                return this.$http.get(Horizon.basePath + '/api/flow/pauses')
+                    .then(response => { this.pausedTargets = response.data?.targets ?? []; })
+                    .catch(() => { this.pausedTargets = []; });
+            },
+
+            targetLabel(target) {
+                if (target?.job) return this.shortJobName(target.value ?? 'this job');
+
+                return target?.type === 'class' ? this.shortJobName(target.value) : target?.value;
+            },
+
+            /**
+             * Ask before parking every job of a class or run.
+             */
+            requestTargetPause(target) {
+                if (!target || this.controllingTargets.includes(target.key)) return;
+
+                if (target.job) return this.requestJobPause(target);
+
+                const isClass = target.type === 'class';
+
+                this.controlConfirmation = {
+                    kind: 'pause-target',
+                    target,
+                    title: isClass ? `Pause every ${this.targetLabel(target)} job?` : `Pause the ${target.value} run?`,
+                    text: this.pauseExplanation(),
+                    confirmLabel: isClass ? 'Pause class' : 'Pause run',
+                    dismissLabel: 'Keep running',
+                    tone: 'warning',
+                };
+            },
+
+            /**
+             * Ask how widely to pause, starting from one job.
+             *
+             * A job may belong to a run as well as a class, and the two pause
+             * very different amounts of work, so the operator picks.
+             */
+            requestJobPause(target) {
+                const name = this.shortJobName(target.value ?? 'this job');
+
+                return this.$http.get(`${Horizon.basePath}/api/jobs/${encodeURIComponent(target.job)}/run`)
+                    .then(response => {
+                        const group = response.data?.group ?? null;
+                        const jobClass = response.data?.class ?? null;
+                        const scopes = [];
+
+                        if (group) {
+                            scopes.push({
+                                key: `run:${group}`,
+                                title: 'Only this run',
+                                value: group,
+                                text: `Other runs of ${name} keep going.`,
+                                confirmLabel: 'Pause run',
+                                target: { type: 'run', value: group, key: `run:${group}` },
+                            });
+                        }
+
+                        if (jobClass) {
+                            scopes.push({
+                                key: `class:${jobClass}`,
+                                title: `Every ${name} job`,
+                                value: jobClass,
+                                text: group ? 'Every run of this class waits, whoever dispatched it.' : 'This job declares no run, so it pauses by class.',
+                                confirmLabel: 'Pause class',
+                                target: { type: 'class', value: jobClass, key: `class:${jobClass}` },
+                            });
+                        }
+
+                        if (!scopes.length) {
+                            this.showControlNotice('error', `${name} cannot be paused: its payload names no job class.`);
+                            return;
+                        }
+
+                        this.controlConfirmation = {
+                            kind: 'pause-target',
+                            title: `Pause jobs like ${name}?`,
+                            text: this.pauseExplanation(),
+                            scopes,
+                            scope: scopes[0].key,
+                            runHint: group ? null : 'To pause a single run instead, give the job a cancellationGroup().',
+                            confirmLabel: scopes[0].confirmLabel,
+                            dismissLabel: 'Keep running',
+                            tone: 'warning',
+                        };
+                    })
+                    .catch(error => {
+                        const message = error?.response?.data?.message;
+                        this.showControlNotice('error', message || `${name} could not be read, so nothing was paused.`);
+                    });
+            },
+
+            pauseExplanation() {
+                return 'Waiting jobs are parked now and new ones are parked when a worker reaches them. The rest of the queue keeps running and no attempts are used. A job already running finishes. Resume puts everything back in order.';
+            },
+
+            selectPauseScope(scope) {
+                if (!this.controlConfirmation) return;
+
+                this.controlConfirmation = {
+                    ...this.controlConfirmation,
+                    scope: scope.key,
+                    confirmLabel: scope.confirmLabel,
+                };
+            },
+
+            /**
+             * Ask before removing every job of a class or run.
+             */
+            requestTargetRemoval(target) {
+                if (!target || this.controllingTargets.includes(target.key)) return;
+
+                this.controlConfirmation = {
+                    kind: 'remove-target',
+                    target,
+                    title: target.type === 'run' ? `Remove the ${target.value} run?` : `Remove every waiting ${this.targetLabel(target)} job?`,
+                    text: target.type === 'run'
+                        ? 'Waiting and parked jobs in this run are removed and retained as cancelled. The run is cancelled in place of its pause, so jobs it dispatches later are dropped until the cancellation lifts.'
+                        : 'Waiting and parked jobs of this class are removed and retained as cancelled. A job already running finishes, and anything it dispatches later is queued as usual unless this class is paused.',
+                    confirmLabel: 'Remove jobs',
+                    dismissLabel: 'Keep them',
+                    tone: 'danger',
+                };
+            },
+
+            /**
+             * Pause, resume, or remove every job of a class or run.
+             */
+            controlTarget(action, target) {
+                if (!target || !['pause', 'resume', 'remove'].includes(action)) return;
+
+                const key = target.key;
+                if (this.controllingTargets.includes(key)) return;
+
+                const label = this.targetLabel(target);
+
+                if (this.isMock) {
+                    this.showControlNotice('success', `${label} was ${action === 'pause' ? 'paused' : (action === 'resume' ? 'resumed' : 'cleared')} in this demo only.`);
+                    this.recordControlEvent(`mock-target-${key}-${action}`, `${label} ${action}d`, 'Mock visualization only — Redis was not changed.');
+
+                    return Promise.resolve();
+                }
+
+                this.controllingTargets = [...this.controllingTargets, key];
+
+                const body = target.job ? { job: target.job } : { type: target.type, value: target.value };
+                const url = action === 'pause'
+                    ? `${Horizon.basePath}/api/flow/pauses`
+                    : `${Horizon.basePath}/api/flow/pauses/${action}`;
+
+                return this.$http.post(url, body)
+                    .then(response => {
+                        const data = response.data ?? {};
+                        const name = data.type === 'class' ? this.shortJobName(data.value) : (data.value ?? label);
+
+                        if (action === 'pause') {
+                            const parked = Number(data.parked_now ?? 0);
+                            this.showControlNotice('success', `${name} was paused; ${this.formatNumber(parked)} waiting job${parked === 1 ? '' : 's'} parked.`);
+                            this.recordControlEvent(`target-${data.key}-pause`, `${name} paused`, 'Its jobs are parked as workers reach them; the rest of the queue keeps running.');
+                        } else if (action === 'resume') {
+                            const restored = Number(data.restored ?? 0);
+                            this.showControlNotice('success', `${name} was resumed; ${this.formatNumber(restored)} parked job${restored === 1 ? '' : 's'} queued again.`);
+                            this.recordControlEvent(`target-${data.key}-resume`, `${name} resumed`, 'Parked jobs are back on their queues.');
+                        } else {
+                            const removed = Number(data.purged ?? 0) + Number(data.discarded ?? 0);
+                            this.showControlNotice('success', `${this.formatNumber(removed)} ${name} job${removed === 1 ? '' : 's'} removed.`);
+                            this.recordControlEvent(`target-${data.key}-remove`, `${name} removed`, 'Waiting and parked jobs were retained as cancelled.');
+                        }
+
+                        if (data.truncated) {
+                            this.showControlNotice('error', `The pending scan hit its limit — raise cancellation.purge_limit to reach the rest; workers still handle the jobs they pick up.`);
+                        }
+
+                        this.loadPausedTargets();
+                        if (action === 'remove' && data.type === 'run') this.loadCancelledRuns();
+                        if (this.selectedJob) this.loadJobRun(this.selectedJob);
+                        setTimeout(() => this.refreshFlowPeriodically(), 1200);
+                    })
+                    .catch(error => {
+                        const message = error?.response?.data?.message;
+                        this.showControlNotice('error', message || `${label} could not be ${action === 'remove' ? 'removed' : action + 'd'}.`);
+                    })
+                    .finally(() => {
+                        this.controllingTargets = this.controllingTargets.filter(item => item !== key);
                     });
             },
 
@@ -1879,6 +2081,8 @@
                             :can-dispatch="canDispatch"
                             :cancelled-runs="cancelledRuns"
                             :releasing-runs="releasingRuns"
+                            :paused-targets="pausedTargets"
+                            :controlling-targets="controllingTargets"
                             :nodes="graphNodes"
                             :selected-id="selectedId"
                             :mode="flowMode"
@@ -1888,6 +2092,9 @@
                             @resume-queue="queue => controlQueue(queue, 'resume')"
                             @dispatch-to-queue="openDispatch"
                             @release-run="releaseRun"
+                            @pause-target="requestTargetPause"
+                            @resume-target="target => controlTarget('resume', target)"
+                            @remove-target="requestTargetRemoval"
                             @open-failed="openJobModal"
                             @open-activity="selectWorkspaceTab('activity')"
                             @open-graph="flowMode = 'graph'"
@@ -1928,6 +2135,29 @@
                     <div class="lf-confirm-title" id="lf-confirm-title">{{ controlConfirmation.title }}</div>
                     <div class="lf-confirm-text" id="lf-confirm-text">{{ controlConfirmation.text }}</div>
                 </div>
+                <fieldset class="lf-scope" v-if="controlConfirmation.scopes">
+                    <legend class="visually-hidden">What to pause</legend>
+                    <label
+                        class="lf-scope-option"
+                        :class="{ 'lf-scope-option-active': controlConfirmation.scope === scope.key }"
+                        v-for="scope in controlConfirmation.scopes"
+                        :key="scope.key"
+                    >
+                        <input
+                            type="radio"
+                            name="lf-pause-scope"
+                            :value="scope.key"
+                            :checked="controlConfirmation.scope === scope.key"
+                            @change="selectPauseScope(scope)"
+                        >
+                        <span class="lf-scope-copy">
+                            <span class="lf-scope-title">{{ scope.title }}</span>
+                            <code class="lf-scope-value">{{ scope.value }}</code>
+                            <span class="lf-scope-text">{{ scope.text }}</span>
+                        </span>
+                    </label>
+                    <p class="lf-scope-hint" v-if="controlConfirmation.runHint">{{ controlConfirmation.runHint }}</p>
+                </fieldset>
                 <div class="lf-confirm-actions">
                     <button class="lf-control-btn" type="button" @click="cancelControlConfirmation">{{ controlConfirmation.dismissLabel ?? 'Cancel' }}</button>
                     <button
@@ -1966,6 +2196,8 @@
             @close="closeJobModal"
             @retry="retryJob"
             @cancel-run="requestRunCancellation"
+            @pause-run="group => requestTargetPause({ type: 'run', value: group, key: `run:${group}` })"
+            @resume-run="target => controlTarget('resume', target)"
         />
     </div>
 </template>
@@ -1988,6 +2220,8 @@
         --lf-green:   #059669;
         --lf-amber:   #d97706;
         --lf-red:     #dc2626;
+        --lf-amber-bg:   rgba(217, 119, 6, .07);
+        --lf-amber-edge: rgba(217, 119, 6, .38);
 
         --lf-canvas-bg:    var(--bs-secondary-bg, #e9ecef);
         --lf-canvas-edge:  rgba(16, 20, 28, 0.10);
@@ -2035,6 +2269,8 @@
         --lf-green:   #10b981;
         --lf-amber:   #f59e0b;
         --lf-red:     #ef4444;
+        --lf-amber-bg:   rgba(245, 158, 11, .09);
+        --lf-amber-edge: rgba(245, 158, 11, .40);
 
         --lf-canvas-bg:    #070b14;
         --lf-canvas-edge:  #151c2a;
@@ -2684,11 +2920,17 @@
     .lf-jstate-pending::before   { content: '\25F7'; }
     .lf-jstate-reserved::before  { content: '\25B6'; font-size: 8px; }
     .lf-jstate-cancellation_requested::before { content: '!'; }
+    .lf-jstate-paused::before    { content: '\2016'; font-size: 10px; }
     .lf-jstate-cancelled::before { content: '\2212'; }
     .lf-jstate-completed::before { content: '\2713'; }
     .lf-jstate-failed::before    { content: '\00D7'; font-size: 12px; }
     .lf-jstate-pending   { color: var(--lf-muted); border-color: var(--lf-border);        background: var(--lf-hover); }
     .lf-jstate-reserved  { color: var(--lf-blue);  border-color: var(--lf-blue-edge);     background: var(--lf-blue-bg); }
+    .lf-jstate-paused {
+        color: var(--lf-amber);
+        border-color: var(--lf-amber-edge);
+        background: repeating-linear-gradient(-45deg, var(--lf-amber-bg) 0 3px, transparent 3px 6px), var(--lf-panel);
+    }
     .lf-jstate-cancellation_requested { color: var(--lf-amber); border-color: rgba(217, 119, 6, .35); background: rgba(217, 119, 6, .08); }
     .lf-jstate-cancelled { color: var(--lf-muted); border-color: var(--lf-border); background: var(--lf-hover); }
     .lf-jstate-completed { color: var(--lf-green); border-color: var(--lf-green-edge);    background: var(--lf-green-bg); }
@@ -2809,6 +3051,7 @@
     .lf-activity-filter:hover { background: var(--lf-hover); color: var(--lf-text); }
     .lf-activity-filter-active { background: var(--lf-hover); color: var(--lf-text); border-color: var(--lf-muted); }
     .lf-activity-filter-pending.lf-activity-filter-active { color: var(--lf-muted); }
+    .lf-activity-filter-paused.lf-activity-filter-active { color: var(--lf-amber); border-color: var(--lf-amber-edge); background: var(--lf-amber-bg); }
     .lf-activity-filter-reserved.lf-activity-filter-active { color: var(--lf-blue); border-color: var(--lf-blue-edge); background: var(--lf-blue-bg); }
     .lf-activity-filter-completed.lf-activity-filter-active { color: var(--lf-green); border-color: var(--lf-green-edge); background: var(--lf-green-bg); }
     .lf-activity-filter-failed.lf-activity-filter-active { color: var(--lf-red); border-color: var(--lf-red-edge); background: var(--lf-red-bg); }
@@ -3012,6 +3255,8 @@
     }
     .lf-job-class:first-of-type,
     .lf-job-row:first-of-type { border-top: none; padding-top: 0; }
+    .lf-job-class > div:first-child { flex: 1; min-width: 0; }
+    .lf-job-class-actions { display: flex; flex: 0 0 auto; gap: 4px; }
     .lf-job-main { flex: 1; min-width: 0; }
     .lf-job-name {
         color: var(--lf-text);
@@ -3730,6 +3975,7 @@
     }
     .lf-run + .lf-modal-actions { padding-top: 0; }
     .lf-run .lf-mini-btn { margin-top: 9px; }
+    .lf-run-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
     /* the ledger */
     .lf-runs {
@@ -3775,6 +4021,174 @@
     }
     .lf-run-figure span { color: var(--lf-dim); font-size: 9px; letter-spacing: .04em; }
     .lf-run-figure-clock b { color: var(--lf-amber); }
+
+    /*
+     * Parked work. A hatched amber band is the one mark for "held, not lost":
+     * it edges the paused list, a paused class, and every parked job chip,
+     * and is used nowhere else, so it always means the same thing.
+     */
+    .lf {
+        --lf-hatch: repeating-linear-gradient(-45deg, var(--lf-amber) 0 2px, transparent 2px 5px);
+    }
+
+    .lf-bay {
+        position: relative;
+        margin-bottom: 12px;
+        padding: 10px 12px 2px 19px;
+        border: 1px solid var(--lf-amber-edge);
+        border-radius: 6px;
+        background: var(--lf-panel);
+        overflow: hidden;
+    }
+    .lf-bay::before {
+        content: '';
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 7px;
+        background: var(--lf-hatch);
+        border-right: 1px solid var(--lf-amber-edge);
+    }
+    .lf-bay-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .lf-bay-title {
+        margin: 0;
+        color: var(--lf-amber);
+        font-size: 9px;
+        font-weight: 800;
+        letter-spacing: .12em;
+        text-transform: uppercase;
+    }
+    .lf-bay-total { color: var(--lf-muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+    .lf-bay-list { margin: 4px 0 0; padding: 0; list-style: none; }
+    .lf-bay-row {
+        display: grid;
+        grid-template-columns: 42px minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 0;
+        border-top: 1px solid var(--lf-border);
+    }
+    .lf-bay-row:first-child { border-top: 0; }
+    .lf-bay-count { display: flex; flex-direction: column; align-items: flex-end; line-height: 1; }
+    .lf-bay-count b {
+        color: var(--lf-text);
+        font-size: 19px;
+        font-weight: 650;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: -.02em;
+    }
+    .lf-bay-count span { margin-top: 3px; color: var(--lf-dim); font-size: 9.5px; }
+    .lf-bay-count-empty b { color: var(--lf-dim); }
+    .lf-bay-body { min-width: 0; }
+    .lf-bay-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .lf-bay-kind {
+        flex: 0 0 auto;
+        padding: 0 5px;
+        border: 1px solid var(--lf-amber-edge);
+        border-radius: 3px;
+        background: var(--lf-amber-bg);
+        color: var(--lf-amber);
+        font-size: 9.5px;
+        font-weight: 650;
+        line-height: 15px;
+    }
+    .lf-bay-label {
+        min-width: 0;
+        overflow: hidden;
+        color: var(--lf-text);
+        font-size: 12px;
+        font-weight: 650;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    /* a run key differs from its neighbours at the end, so it wraps rather than truncating */
+    .lf-bay-label-key {
+        overflow-wrap: break-word;
+        white-space: normal;
+        font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+        font-size: 11.5px;
+        font-weight: 600;
+    }
+    .lf-bay-seg { white-space: nowrap; }
+    .lf-bay-ns {
+        margin-top: 1px;
+        overflow: hidden;
+        color: var(--lf-dim);
+        font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+        font-size: 10px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .lf-bay-meta { margin-top: 3px; color: var(--lf-muted); font-size: 10.5px; }
+    .lf-bay-actions { display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
+    .lf-bay-resume,
+    .lf-bay-remove {
+        border-radius: 4px;
+        font-size: 10.5px;
+        font-weight: 650;
+        line-height: 1.2;
+        cursor: pointer;
+    }
+    .lf-bay-resume {
+        padding: 4px 11px;
+        border: 1px solid var(--lf-green-edge);
+        background: var(--lf-green-bg);
+        color: var(--lf-green);
+    }
+    .lf-bay-resume:hover:not(:disabled) { background: var(--lf-green); border-color: var(--lf-green); color: #fff; }
+    .lf-dark .lf-bay-resume:hover:not(:disabled) { color: #08150f; }
+    .lf-bay-remove {
+        padding: 2px 11px;
+        border: 1px solid transparent;
+        background: none;
+        color: var(--lf-dim);
+    }
+    .lf-bay-remove:hover:not(:disabled) { color: var(--lf-red); text-decoration: underline; text-underline-offset: 2px; }
+    .lf-bay-resume:disabled,
+    .lf-bay-remove:disabled { opacity: .55; cursor: not-allowed; }
+    .lf-bay-resume:focus-visible,
+    .lf-bay-remove:focus-visible { outline: 2px solid var(--lf-violet); outline-offset: 2px; }
+
+    /* a paused class carries the same band down its edge */
+    .lf-job-class-paused { position: relative; padding-left: 11px; }
+    .lf-job-class-paused::before {
+        content: '';
+        position: absolute;
+        top: 6px;
+        bottom: 6px;
+        left: 0;
+        width: 4px;
+        border-radius: 2px;
+        background: var(--lf-hatch);
+    }
+    .lf-job-class-paused:first-of-type::before { top: 0; }
+    .lf-job-held { margin-top: 2px; color: var(--lf-amber); font-size: 10px; font-weight: 650; }
+
+    /* choosing how much to pause */
+    .lf-scope { grid-column: 2; display: grid; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+    .lf-scope-option {
+        display: grid;
+        grid-template-columns: 14px minmax(0, 1fr);
+        gap: 9px;
+        padding: 9px 11px;
+        border: 1px solid var(--lf-border);
+        border-radius: 6px;
+        cursor: pointer;
+    }
+    .lf-scope-option:hover { border-color: var(--lf-amber-edge); }
+    .lf-scope-option-active { border-color: var(--lf-amber); background: var(--lf-amber-bg); }
+    .lf-scope-option:focus-within { outline: 2px solid var(--lf-violet); outline-offset: 1px; }
+    .lf-scope-option input { align-self: start; margin: 3px 0 0; accent-color: var(--lf-amber); }
+    .lf-scope-copy { display: grid; gap: 2px; min-width: 0; }
+    .lf-scope-title { color: var(--lf-text); font-size: 12px; font-weight: 650; }
+    .lf-scope-value {
+        overflow-wrap: anywhere;
+        color: var(--lf-muted);
+        font-size: 10.5px;
+        background: none;
+        padding: 0;
+    }
+    .lf-scope-text { color: var(--lf-muted); font-size: 10.5px; line-height: 1.45; }
+    .lf-scope-hint { margin: 2px 0 0; color: var(--lf-dim); font-size: 10.5px; }
 
     /* dispatch is the constructive pole, so its commit reads as one */
     .lf-dispatch-go {

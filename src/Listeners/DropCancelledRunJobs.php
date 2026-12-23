@@ -4,9 +4,11 @@ namespace Laravel\Horizon\Listeners;
 
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Jobs\RedisJob;
 use Laravel\Horizon\Contracts\JobControlRepository;
 use Laravel\Horizon\Exceptions\CancellationStateUnavailableException;
 use Laravel\Horizon\JobRunInspector;
+use Laravel\Horizon\RedisQueue;
 use Throwable;
 
 /**
@@ -101,7 +103,13 @@ class DropCancelledRunJobs
 
         $this->recordDrop($group, $payload['id'] ?? null);
 
-        $job->delete();
+        $queue = $job instanceof RedisJob ? $job->getRedisQueue() : null;
+
+        if ($queue instanceof RedisQueue) {
+            $queue->deleteSilently($job);
+        } else {
+            $job->delete();
+        }
     }
 
     /**

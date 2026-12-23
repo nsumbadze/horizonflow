@@ -8,6 +8,7 @@ use Laravel\Horizon\Contracts\JobControlRepository;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Http\Middleware\AuthenticateElevatedControl;
 use Laravel\Horizon\JobRunInspector;
+use Laravel\Horizon\JobTarget;
 
 class RunControlController extends Controller
 {
@@ -39,13 +40,112 @@ class RunControlController extends Controller
         JobRunInspector $runs,
         JobControlRepository $controls
     ): array {
-        $group = $this->groupForJob($id, $jobs, $runs);
+        $payload = $this->payloadForJob($id, $jobs);
+        $group = $runs->groupForPayload($payload);
+        $class = JobTarget::classOf($payload);
 
         return [
             'id' => $id,
             'group' => $group,
             'run' => $group === null ? null : $controls->cancelledRun($group),
+            'class' => $class,
+            'paused_run' => $group === null ? null : $controls->pausedTarget(JobTarget::run($group)),
+            'paused_class' => $class === null ? null : $controls->pausedTarget(JobTarget::forClass($class)),
         ];
+    }
+
+    /**
+     * List the classes and runs that are currently paused.
+     *
+     * @return array<string, mixed>
+     */
+    public function paused(JobControlRepository $controls): array
+    {
+        return ['targets' => $controls->pausedTargets()];
+    }
+
+    /**
+     * Pause a class or run, by name or by a job that belongs to it.
+     *
+     * @return array<string, mixed>
+     */
+    public function pause(
+        Request $request,
+        JobControlRepository $controls,
+        JobRepository $jobs,
+        JobRunInspector $runs
+    ): array {
+        $target = $this->requestedTarget($request, $jobs, $runs);
+
+        return array_merge(['action' => 'paused'], $controls->pauseTarget($target, $this->operator($request)));
+    }
+
+    /**
+     * Resume a paused class or run.
+     *
+     * @return array<string, mixed>
+     */
+    public function resume(
+        Request $request,
+        JobControlRepository $controls,
+        JobRepository $jobs,
+        JobRunInspector $runs
+    ): array {
+        return $controls->resumeTarget($this->requestedTarget($request, $jobs, $runs));
+    }
+
+    /**
+     * Remove every waiting and parked job of a class or run.
+     *
+     * @return array<string, mixed>
+     */
+    public function remove(
+        Request $request,
+        JobControlRepository $controls,
+        JobRepository $jobs,
+        JobRunInspector $runs
+    ): array {
+        $target = $this->requestedTarget($request, $jobs, $runs);
+
+        try {
+            return $controls->removeTarget($target, $this->operator($request));
+        } catch (InvalidArgumentException $exception) {
+            abort(422, $exception->getMessage());
+        }
+    }
+
+    /**
+     * Get the class or run the request is addressing.
+     *
+     * A job stands in for the narrowest target it belongs to: its run when it
+     * declares one, its class otherwise.
+     */
+    protected function requestedTarget(Request $request, JobRepository $jobs, JobRunInspector $runs): JobTarget
+    {
+        $type = trim((string) $request->input('type', ''));
+        $value = trim((string) $request->input('value', ''));
+
+        try {
+            if ($type !== '' || $value !== '') {
+                return JobTarget::from($type, $value);
+            }
+
+            $id = trim((string) $request->input('job', ''));
+
+            if ($id === '') {
+                abort(422, 'A class, a run, or a job that belongs to one is required.');
+            }
+
+            $target = JobTarget::forPayload($this->payloadForJob($id, $jobs), $runs);
+        } catch (InvalidArgumentException $exception) {
+            abort(422, $exception->getMessage());
+        }
+
+        if ($target === null) {
+            abort(422, 'That job names no class that can be addressed.');
+        }
+
+        return $target;
     }
 
     /**
@@ -117,6 +217,16 @@ class RunControlController extends Controller
      */
     protected function groupForJob(string $id, JobRepository $jobs, JobRunInspector $runs): ?string
     {
+        return $runs->groupForPayload($this->payloadForJob($id, $jobs));
+    }
+
+    /**
+     * Read the decoded payload of a stored job.
+     *
+     * @return array<string, mixed>
+     */
+    protected function payloadForJob(string $id, JobRepository $jobs): array
+    {
         if (! preg_match('/\A[A-Za-z0-9-]{1,128}\z/', $id)) {
             abort(422, 'The job ID is invalid.');
         }
@@ -129,7 +239,7 @@ class RunControlController extends Controller
 
         $payload = json_decode((string) ($job->payload ?? ''), true);
 
-        return is_array($payload) ? $runs->groupForPayload($payload) : null;
+        return is_array($payload) ? $payload : [];
     }
 
     /**

@@ -13,7 +13,7 @@
             cancellingRun: { type: Boolean, default: false },
         },
 
-        emits: ['close', 'retry', 'cancel-run'],
+        emits: ['close', 'retry', 'cancel-run', 'pause-run', 'resume-run'],
 
         computed: {
             modalJobName() {
@@ -79,14 +79,29 @@
                 <template v-else>
                     <p class="lf-run-text">
                         Cancelling this one job leaves the rest of the run going — a chained job simply queues its
-                        successor. Cancel the run to stop every job carrying this key.
+                        successor. Pause the run to hold every job carrying this key until you resume it, or cancel
+                        the run to stop them for good.
                     </p>
-                    <button
-                        class="lf-mini-btn lf-mini-btn-danger"
-                        type="button"
-                        :disabled="cancellingRun"
-                        @click="$emit('cancel-run', run.group)"
-                    >{{ cancellingRun ? 'cancelling…' : 'cancel run' }}</button>
+                    <div class="lf-run-actions">
+                        <button
+                            v-if="!run.paused_run"
+                            class="lf-mini-btn"
+                            type="button"
+                            @click="$emit('pause-run', run.group)"
+                        >pause run</button>
+                        <button
+                            v-else
+                            class="lf-mini-btn lf-mini-btn-safe"
+                            type="button"
+                            @click="$emit('resume-run', run.paused_run)"
+                        >resume run · {{ formatNumber(run.paused_run.parked ?? 0) }} parked</button>
+                        <button
+                            class="lf-mini-btn lf-mini-btn-danger"
+                            type="button"
+                            :disabled="cancellingRun"
+                            @click="$emit('cancel-run', run.group)"
+                        >{{ cancellingRun ? 'cancelling…' : 'cancel run' }}</button>
+                    </div>
                 </template>
             </div>
 

@@ -62,6 +62,24 @@ class RunCancellationTest extends IntegrationTest
         $this->assertSame(0, Queue::size('default'));
     }
 
+    public function test_a_dropped_job_never_reaches_the_worker_and_stays_cancelled(): void
+    {
+        $this->controls()->cancelRun('test-run:2');
+
+        $id = Queue::push(new ChainedRunJob(2));
+
+        $processing = 0;
+        \Illuminate\Support\Facades\Event::listen(\Illuminate\Queue\Events\JobProcessing::class, function () use (&$processing) {
+            $processing++;
+        });
+
+        $this->work();
+
+        $this->assertSame(0, $processing);
+        $this->assertSame('cancelled', $this->job($id)->status);
+        $this->assertSame(1, $this->controls()->cancelledRun('test-run:2')['dropped']);
+    }
+
     public function test_cancelling_a_run_stops_a_self_chaining_walk(): void
     {
         Queue::push(new ChainedRunJob(2));

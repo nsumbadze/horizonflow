@@ -24,6 +24,13 @@ class RedisQueue extends BaseQueue
     protected $lastPushed;
 
     /**
+     * Reserved jobs removed without running, so not recorded as completed.
+     *
+     * @var \WeakMap<\Illuminate\Queue\Jobs\RedisJob, bool>|null
+     */
+    protected $silentlyDeleted;
+
+    /**
      * Get the number of queue jobs that are ready to process.
      *
      * @param  string|null  $queue
@@ -162,6 +169,18 @@ class RedisQueue extends BaseQueue
 
         $result = parent::pop($queue, $index);
 
+        // Jobs of a cancelled run are dropped, and jobs of a paused class or
+        // run are parked, as they come off the queue: the worker never sees
+        // them, and the next job is tried instead. The bound keeps one pop
+        // from walking an arbitrarily long held-back backlog.
+        for (
+            $skipped = 0;
+            $result && $skipped < 100 && ($this->dropIfCancelled($controls, $result) || $this->parkIfPaused($controls, $result));
+            $skipped++
+        ) {
+            $result = parent::pop($queue, $index);
+        }
+
         if (! $result) {
             return null;
         }
@@ -201,6 +220,131 @@ class RedisQueue extends BaseQueue
     }
 
     /**
+     * Atomically move an exact payload from the queue into a parking list.
+     */
+    public function parkPending(string $queue, string $payload, string $parking): bool
+    {
+        $key = $this->queueKey($queue);
+
+        return (int) $this->getConnection()->eval(
+            LuaScripts::parkPending(),
+            4,
+            $key,
+            $key.':delayed',
+            $key.':notify',
+            $this->parkingKey($queue, $parking),
+            $payload
+        ) > 0;
+    }
+
+    /**
+     * Move a reserved job into a parking list instead of running it.
+     *
+     * The original payload is parked, so the attempt this reservation counted
+     * is given back. The job is then marked deleted for the worker without
+     * being recorded as completed.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    public function parkReserved($job, string $parking): bool
+    {
+        $queue = (string) $job->getQueue();
+        $key = $this->queueKey($queue);
+
+        $parked = (int) $this->getConnection()->eval(
+            LuaScripts::parkReserved(),
+            2,
+            $key.':reserved',
+            $this->parkingKey($queue, $parking),
+            $job->getReservedJob(),
+            $job->getRawBody()
+        ) > 0;
+
+        if ($parked) {
+            $this->deleteSilently($job);
+        }
+
+        return $parked;
+    }
+
+    /**
+     * Move every job in a parking list back onto the queue.
+     *
+     * @return array<int, string>
+     */
+    public function unpark(string $queue, string $parking): array
+    {
+        $key = $this->queueKey($queue);
+
+        $payloads = $this->getConnection()->eval(
+            LuaScripts::unparkAll(),
+            4,
+            $key,
+            $key.':delayed',
+            $key.':notify',
+            $this->parkingKey($queue, $parking)
+        );
+
+        $payloads = is_array($payloads) ? array_values(array_filter($payloads, 'is_string')) : [];
+
+        foreach ($payloads as $payload) {
+            $this->event($this->getQueue($queue), new JobPending($payload));
+        }
+
+        return $payloads;
+    }
+
+    /**
+     * Remove and return every job in a parking list without queueing it.
+     *
+     * @return array<int, string>
+     */
+    public function discardParked(string $queue, string $parking): array
+    {
+        $key = $this->parkingKey($queue, $parking);
+        $entries = [];
+
+        while (is_string($entry = $this->getConnection()->lpop($key))) {
+            $job = json_decode($entry, true);
+
+            if (is_array($job) && is_string($job['payload'] ?? null)) {
+                $entries[] = $job['payload'];
+            }
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Get the number of jobs in a parking list.
+     */
+    public function parkedSize(string $queue, string $parking): int
+    {
+        return (int) $this->getConnection()->llen($this->parkingKey($queue, $parking));
+    }
+
+    /**
+     * Get the parking list key for the given queue.
+     *
+     * It shares the queue key's hash tag, so it lives in the same cluster slot
+     * as the ready list it moves jobs to and from.
+     */
+    protected function parkingKey(string $queue, string $parking): string
+    {
+        return $this->queueKey($queue).':parked:'.$parking;
+    }
+
+    /**
+     * Get the Redis key of the given queue.
+     */
+    protected function queueKey(?string $queue): string
+    {
+        return method_exists(parent::class, 'getQueueRedisKey')
+            ? $this->getQueueRedisKey($queue)
+            : $this->getQueue($queue);
+    }
+
+    /**
      * Migrate the delayed jobs that are ready to the regular queue.
      *
      * @param  string  $from
@@ -226,6 +370,12 @@ class RedisQueue extends BaseQueue
     public function deleteReserved($queue, $job)
     {
         parent::deleteReserved($queue, $job);
+
+        if (isset($this->silentlyDeleted[$job])) {
+            unset($this->silentlyDeleted[$job]);
+
+            return;
+        }
 
         $this->event($this->getQueue($queue), new JobDeleted($job, $job->getReservedJob()));
     }
@@ -261,6 +411,92 @@ class RedisQueue extends BaseQueue
             $this->container->make(Dispatcher::class)->dispatch(
                 $event->connection($this->getConnectionName())->queue($queue)
             );
+        }
+    }
+
+    /**
+     * Remove a reserved job without recording it as completed.
+     *
+     * The worker still sees it as deleted, so it is never run, but Horizon
+     * keeps whatever status the caller gave it, such as cancelled or paused.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    public function deleteSilently($job): void
+    {
+        $this->silentlyDeleted ??= new \WeakMap;
+        $this->silentlyDeleted[$job] = true;
+
+        $job->delete();
+    }
+
+    /**
+     * Drop a freshly reserved job if its run is cancelled.
+     *
+     * A lookup that fails here leaves the job alone: the DropCancelledRunJobs
+     * listener checks again before it runs and applies the configured
+     * failure policy there.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    protected function dropIfCancelled(?JobControlRepository $controls, $job): bool
+    {
+        if ($controls === null || ! $this->container) {
+            return false;
+        }
+
+        try {
+            if (! $controls->anyRunCancelled()) {
+                return false;
+            }
+
+            $payload = $job->payload();
+            $group = is_array($payload) ? $this->container->make(JobRunInspector::class)->groupForPayload($payload) : null;
+
+            if ($group === null || ! $controls->runCancelled($group)) {
+                return false;
+            }
+        } catch (\Throwable) {
+            return false;
+        }
+
+        try {
+            $controls->recordRunDrop($group, is_string($id = $job->getJobId()) ? $id : null);
+        } catch (\Throwable) {
+            // Bookkeeping never decides whether the drop happens.
+        }
+
+        $this->deleteSilently($job);
+
+        return true;
+    }
+
+    /**
+     * Park a freshly reserved job if its class or run is paused.
+     *
+     * A lookup that fails here leaves the job alone: the ParkPausedJobs
+     * listener checks again before it runs and applies the configured
+     * failure policy there.
+     *
+     * @param  \Illuminate\Queue\Jobs\RedisJob  $job
+     */
+    protected function parkIfPaused(?JobControlRepository $controls, $job): bool
+    {
+        if ($controls === null) {
+            return false;
+        }
+
+        try {
+            if (! $controls->anyTargetPaused()) {
+                return false;
+            }
+
+            $payload = $job->payload();
+            $target = is_array($payload) ? $controls->pausedTargetFor($payload) : null;
+
+            return $target !== null && $controls->parkReservedJob($target, $job);
+        } catch (\Throwable) {
+            return false;
         }
     }
 

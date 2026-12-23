@@ -3,6 +3,7 @@
 namespace Laravel\Horizon\Tests\Feature\Doubles;
 
 use Laravel\Horizon\Contracts\JobControlRepository;
+use Laravel\Horizon\JobTarget;
 use RuntimeException;
 
 /**
@@ -119,5 +120,61 @@ class FailingJobControlRepository implements JobControlRepository
         $this->guard(__FUNCTION__);
 
         $this->inner->recordRunDrop($group, $id);
+    }
+
+    public function pauseTarget(JobTarget $target, ?string $operator = null): array
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->pauseTarget($target, $operator);
+    }
+
+    public function resumeTarget(JobTarget $target): array
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->resumeTarget($target);
+    }
+
+    public function removeTarget(JobTarget $target, ?string $operator = null): array
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->removeTarget($target, $operator);
+    }
+
+    public function pausedTarget(JobTarget $target): ?array
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->pausedTarget($target);
+    }
+
+    public function pausedTargets(): array
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->pausedTargets();
+    }
+
+    public function anyTargetPaused(): bool
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->anyTargetPaused();
+    }
+
+    public function pausedTargetFor(array $payload): ?JobTarget
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->pausedTargetFor($payload);
+    }
+
+    public function parkReservedJob(JobTarget $target, $job): bool
+    {
+        $this->guard(__FUNCTION__);
+
+        return $this->inner->parkReservedJob($target, $job);
     }
 }

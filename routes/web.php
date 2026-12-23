@@ -24,6 +24,10 @@ Route::prefix('api')->group(function () {
     Route::get('/flow/runs', 'RunControlController@index')->name('horizonxflow.flow.runs.index');
     Route::post('/flow/runs/cancel', 'RunControlController@store')->name('horizonxflow.flow.runs.cancel');
     Route::post('/flow/runs/release', 'RunControlController@release')->name('horizonxflow.flow.runs.release');
+    Route::get('/flow/pauses', 'RunControlController@paused')->name('horizonxflow.flow.pauses.index');
+    Route::post('/flow/pauses', 'RunControlController@pause')->name('horizonxflow.flow.pauses.pause');
+    Route::post('/flow/pauses/resume', 'RunControlController@resume')->name('horizonxflow.flow.pauses.resume');
+    Route::post('/flow/pauses/remove', 'RunControlController@remove')->name('horizonxflow.flow.pauses.remove');
 
     // Master Supervisor Routes...
     Route::get('/masters', 'MasterSupervisorController@index')->name('horizon.masters.index');

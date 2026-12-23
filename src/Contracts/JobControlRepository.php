@@ -2,6 +2,8 @@
 
 namespace Laravel\Horizon\Contracts;
 
+use Laravel\Horizon\JobTarget;
+
 interface JobControlRepository
 {
     /**
@@ -84,4 +86,60 @@ interface JobControlRepository
      * Record that a job was dropped because its run is cancelled.
      */
     public function recordRunDrop(string $group, ?string $id = null): void;
+
+    /**
+     * Pause every job of a class or run, parking the ones already waiting.
+     *
+     * @return array<string, mixed>
+     */
+    public function pauseTarget(JobTarget $target, ?string $operator = null): array;
+
+    /**
+     * Resume a paused target, putting its parked jobs back on their queues.
+     *
+     * @return array<string, mixed>
+     */
+    public function resumeTarget(JobTarget $target): array;
+
+    /**
+     * Remove every waiting and parked job of a class or run.
+     *
+     * @return array<string, mixed>
+     */
+    public function removeTarget(JobTarget $target, ?string $operator = null): array;
+
+    /**
+     * Get the pause metadata for a target.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function pausedTarget(JobTarget $target): ?array;
+
+    /**
+     * Get every paused target.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function pausedTargets(): array;
+
+    /**
+     * Determine whether any target is currently paused.
+     *
+     * Workers call this before doing any payload work, so it must stay cheap.
+     */
+    public function anyTargetPaused(): bool;
+
+    /**
+     * Get the paused target the job in the given payload belongs to.
+     *
+     * @param  array<string, mixed>  $payload
+     */
+    public function pausedTargetFor(array $payload): ?JobTarget;
+
+    /**
+     * Park a reserved job of a paused target instead of running it.
+     *
+     * @param  \Illuminate\Contracts\Queue\Job  $job
+     */
+    public function parkReservedJob(JobTarget $target, $job): bool;
 }

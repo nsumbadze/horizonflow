@@ -125,13 +125,14 @@ export default {
          */
         jobStateKey(state) {
             const key = String(state ?? '').toLowerCase();
-            return ['pending', 'reserved', 'cancellation_requested', 'cancelled', 'completed', 'failed'].includes(key) ? key : 'pending';
+            return ['pending', 'reserved', 'paused', 'cancellation_requested', 'cancelled', 'completed', 'failed'].includes(key) ? key : 'pending';
         },
 
         jobCounts(jobClass) {
             const parts = [
                 ['pending', jobClass.pending],
                 ['reserved', jobClass.reserved],
+                ['parked', jobClass.paused],
                 ['cancel requested', jobClass.cancellation_requested],
                 ['cancelled', jobClass.cancelled],
                 ['ok', jobClass.completed],
