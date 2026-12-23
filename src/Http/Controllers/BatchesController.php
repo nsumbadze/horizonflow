@@ -7,6 +7,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Laravel\Horizon\Contracts\JobRepository;
+use Laravel\Horizon\Http\Middleware\AuthenticateControl;
 use Laravel\Horizon\Jobs\RetryFailedJob;
 
 class BatchesController extends Controller
@@ -27,6 +28,8 @@ class BatchesController extends Controller
     public function __construct(BatchRepository $batches)
     {
         parent::__construct();
+
+        $this->middleware(AuthenticateControl::class)->only('retry');
 
         $this->batches = $batches;
     }

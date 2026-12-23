@@ -2,7 +2,64 @@
 
 This file preserves Laravel Horizon release history imported into HorizonFlow. The versions below are official upstream Laravel Horizon versions, not HorizonFlow releases. HorizonFlow uses independent release numbers; synchronization state is recorded in [UPSTREAM.md](UPSTREAM.md).
 
-## [Unreleased](https://github.com/laravel/horizon/compare/v5.48.1...5.x)
+## [Unreleased](https://github.com/laravel/horizon/compare/v5.52.0...5.x)
+
+## [v5.52.0](https://github.com/laravel/horizon/compare/v5.51.0...v5.52.0) - 2026-11-16
+
+### What's Changed
+
+* Dependency floor bump by [@pushpak1300](https://github.com/pushpak1300) in https://github.com/laravel/horizon/pull/1848
+* [5.x] Fix asset compilation after the Vite 8 bump by [@mikebowyerdev](https://github.com/mikebowyerdev) in https://github.com/laravel/horizon/pull/1850
+
+### New Contributors
+
+* [@mikebowyerdev](https://github.com/mikebowyerdev) made their first contribution in https://github.com/laravel/horizon/pull/1850
+
+**Full Changelog**: https://github.com/laravel/horizon/compare/v5.51.0...v5.52.0
+
+## [v5.51.0](https://github.com/laravel/horizon/compare/v5.50.1...v5.51.0) - 2026-11-02
+
+### What's Changed
+
+* Remove security policy in favor of the org-wide default by [@pushpak1300](https://github.com/pushpak1300) in https://github.com/laravel/horizon/pull/1834
+* Bump follow-redirects from 1.16.0 to 1.16.1 by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1835
+* Bump vite and [@vitejs](https://github.com/vitejs)/plugin-vue by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1842
+* Bump follow-redirects from 1.16.1 to 1.16.2 by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1844
+
+**Full Changelog**: https://github.com/laravel/horizon/compare/v5.50.1...v5.51.0
+
+## [v5.50.1](https://github.com/laravel/horizon/compare/v5.50.0...v5.50.1) - 2026-10-13
+
+* Bump moment from 2.30.1 to 2.31.0 by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1822
+* Bump axios from 1.18.0 to 1.20.0 by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1823
+* Bump [@vue](https://github.com/vue)/server-renderer and vue by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1831
+* Bump source-map-js from 1.2.1 to 1.2.2 by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1830
+* [5.x] Fix `horizon:listen` ignoring glob paths with chokidar 5 by [@svidskiy](https://github.com/svidskiy) in https://github.com/laravel/horizon/pull/1832
+* Bump shivammathur/setup-php from 2.37.2 to 2.40.0 in the github-actions group by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1833
+
+## [v5.50.0](https://github.com/laravel/horizon/compare/v5.49.0...v5.50.0) - 2026-09-15
+
+* Add logarithmic auto-scaling strategy by [@Gummibeer](https://github.com/Gummibeer) in https://github.com/laravel/horizon/pull/1818
+* Fix "Delayed Until" showing the same time as "Pushed" for interval de… by [@AdilAzhariOmsan](https://github.com/AdilAzhariOmsan) in https://github.com/laravel/horizon/pull/1819
+
+## [v5.49.0](https://github.com/laravel/horizon/compare/v5.48.3...v5.49.0) - 2026-09-07
+
+* Escape CSP nonce attribute value by [@iliaal](https://github.com/iliaal) in https://github.com/laravel/horizon/pull/1811
+* Bump immutable and sass by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1814
+* Fix Redis Cluster tests in the CI by [@laravel-o11y](https://github.com/laravel-o11y) in https://github.com/laravel/horizon/pull/1817
+* Allow enabling json logs in workers by [@laravel-o11y](https://github.com/laravel-o11y) in https://github.com/laravel/horizon/pull/1815
+
+## [v5.48.3](https://github.com/laravel/horizon/compare/v5.48.2...v5.48.3) - 2026-08-10
+
+* [5.x] Fix `RedisQueue::later()` never passing the delay to the payload by [@lazerg](https://github.com/lazerg) in https://github.com/laravel/horizon/pull/1810
+
+## [v5.48.2](https://github.com/laravel/horizon/compare/v5.48.1...v5.48.2) - 2026-07-27
+
+* Bump axios from 1.16.0 to 1.18.0 by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1796
+* [5.x] Fix `Laravel\Horizon\RedisQueue::later()` usage on Laravel 12.10 and lower. by [@crynobone](https://github.com/crynobone) in https://github.com/laravel/horizon/pull/1798
+* [5.x] Fix `horizon:clear-metrics` clearing nothing on phpredis 6.1+ by [@ademola-emmanuel](https://github.com/ademola-emmanuel) in https://github.com/laravel/horizon/pull/1801
+* Bump actions/checkout from 7.0.0 to 7.0.1 in the github-actions group by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1805
+* Bump postcss from 8.5.13 to 8.5.23 by [@dependabot](https://github.com/dependabot)[bot] in https://github.com/laravel/horizon/pull/1803
 
 ## [v5.48.1](https://github.com/laravel/horizon/compare/v5.48.0...v5.48.1) - 2026-07-20
 
