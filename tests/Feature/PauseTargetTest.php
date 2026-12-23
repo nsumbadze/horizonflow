@@ -30,6 +30,16 @@ class PauseTargetTest extends IntegrationTest
         parent::tearDown();
     }
 
+    /**
+     * Get the ready list's key, which carries a hash tag on Redis Cluster.
+     */
+    protected function queueKey(): string
+    {
+        $queue = Queue::connection();
+
+        return (fn () => $this->queueKey('default'))->call($queue);
+    }
+
     public function test_pausing_a_class_parks_its_waiting_jobs_and_leaves_others_queued(): void
     {
         $paused = Queue::push(new ChainedRunJob(1));
@@ -73,7 +83,7 @@ class PauseTargetTest extends IntegrationTest
 
         $this->controls()->resumeTarget(JobTarget::run('test-run:2'));
 
-        $payload = json_decode(Redis::connection('default')->lindex('queues:default', 0), true);
+        $payload = json_decode(Redis::connection('default')->lindex($this->queueKey(), 0), true);
         $this->assertSame(0, $payload['attempts']);
         $this->assertSame('pending', $this->job($id)->status);
     }
@@ -115,15 +125,16 @@ class PauseTargetTest extends IntegrationTest
     public function test_resuming_returns_delayed_jobs_to_the_delayed_set_with_their_original_time(): void
     {
         Queue::later(600, new ChainedRunJob(3));
-        $score = Redis::connection('default')->zrange('queues:default:delayed', 0, -1, ['withscores' => true]);
+        $score = Redis::connection('default')->zrange($this->queueKey().':delayed', 0, -1, ['withscores' => true]);
+        $this->assertCount(1, $score);
 
         $this->controls()->pauseTarget(JobTarget::run('test-run:3'));
-        $this->assertSame(0, Redis::connection('default')->zcard('queues:default:delayed'));
+        $this->assertSame(0, Redis::connection('default')->zcard($this->queueKey().':delayed'));
 
         $this->controls()->resumeTarget(JobTarget::run('test-run:3'));
 
-        $this->assertEquals($score, Redis::connection('default')->zrange('queues:default:delayed', 0, -1, ['withscores' => true]));
-        $this->assertSame(0, Redis::connection('default')->llen('queues:default'));
+        $this->assertEquals($score, Redis::connection('default')->zrange($this->queueKey().':delayed', 0, -1, ['withscores' => true]));
+        $this->assertSame(0, Redis::connection('default')->llen($this->queueKey()));
     }
 
     public function test_resuming_restores_jobs_in_their_original_order(): void
@@ -137,7 +148,7 @@ class PauseTargetTest extends IntegrationTest
 
         $pages = array_map(
             fn ($payload) => unserialize(json_decode($payload, true)['data']['command'])->page,
-            Redis::connection('default')->lrange('queues:default', 0, -1)
+            Redis::connection('default')->lrange($this->queueKey(), 0, -1)
         );
 
         $this->assertSame([1, 2, 3], $pages);
