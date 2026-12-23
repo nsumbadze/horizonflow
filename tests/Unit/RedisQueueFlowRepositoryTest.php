@@ -513,6 +513,35 @@ class RedisQueueFlowRepositoryTest extends UnitTest
      * @param  array<string, array{length: int, delayed: int, reserved: int}>  $discoveredQueues
      * @param  array<int, string>  $configuredQueues
      */
+    public function test_events_fall_back_to_supervisor_records_when_no_jobs_are_recent(): void
+    {
+        $jobs = Mockery::mock(JobRepository::class);
+        $jobs->shouldReceive('getFailed', 'getPending', 'getCompleted')->with(-1)->andReturn(collect());
+
+        $supervisors = Mockery::mock(SupervisorRepository::class);
+        $supervisors->shouldReceive('all')->andReturn([
+            (object) ['name' => 'host:supervisor-long', 'status' => 'paused'],
+            (object) ['name' => 'host:supervisor-short', 'status' => 'running'],
+        ]);
+
+        $repository = new class(
+            Mockery::mock(WorkloadRepository::class),
+            $jobs,
+            Mockery::mock(MetricsRepository::class),
+            $supervisors,
+        ) extends RedisQueueFlowRepository {
+            public function exposedEvents(): array
+            {
+                return $this->events();
+            }
+        };
+
+        $this->assertSame([
+            ['status' => 'warning', 'label' => 'host:supervisor-long supervisor is paused'],
+            ['status' => 'healthy', 'label' => 'host:supervisor-short supervisor is running'],
+        ], $repository->exposedEvents());
+    }
+
     protected function repository(array $workloadQueues, Collection $pendingJobs, ?Collection $failedJobs = null, int $throughput = 0, array $discoveredQueues = [], array $configuredQueues = [], ?Collection $completedJobs = null, array $measuredQueues = [], ?Collection $cancelledJobs = null, ?JobControlRepository $controls = null): RedisQueueFlowRepository
     {
         $workload = Mockery::mock(WorkloadRepository::class);

@@ -309,9 +309,9 @@ class RedisQueueFlowRepository implements QueueFlowRepository
                 ->all();
         }
 
-        return collect($this->supervisors->all())->take(3)->map(fn (array $supervisor): array => [
-            'status' => $supervisor['status'] === 'paused' ? 'warning' : 'healthy',
-            'label' => sprintf('%s supervisor is %s', $supervisor['name'] ?? 'Horizon', $supervisor['status'] ?? 'running'),
+        return collect($this->supervisors->all())->take(3)->map(fn (object $supervisor): array => [
+            'status' => ($supervisor->status ?? null) === 'paused' ? 'warning' : 'healthy',
+            'label' => sprintf('%s supervisor is %s', $supervisor->name ?? 'Horizon', $supervisor->status ?? 'running'),
         ])->values()->all();
     }
 
