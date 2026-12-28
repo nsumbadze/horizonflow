@@ -84,4 +84,18 @@ class CachedQueueFlowRepositoryTest extends TestCase
         $this->assertTrue($cache->has(CachedQueueFlowRepository::CACHE_KEY.':60'));
         $this->assertTrue($cache->has(CachedQueueFlowRepository::CACHE_KEY.':2592000'));
     }
+
+    public function test_it_falls_back_to_the_documented_ttl_when_the_option_is_missing(): void
+    {
+        $documented = (require __DIR__.'/../../config/horizonxflow.php')['flow']['cache']['payload_ttl'];
+
+        config(['horizonxflow.flow.cache' => []]);
+
+        $cache = Mockery::mock(CacheRepository::class);
+        $cache->shouldReceive('remember')->once()->with(Mockery::any(), $documented, Mockery::any())->andReturn(['source' => 'redis']);
+
+        $repository = new CachedQueueFlowRepository(Mockery::mock(QueueFlowRepository::class), $cache);
+
+        $this->assertSame(['source' => 'redis'], $repository->get());
+    }
 }

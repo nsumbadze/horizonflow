@@ -100,7 +100,7 @@ class DatabaseQueueFlowRepository implements QueueFlowRepository
                 'queue' => $connection['queue'] ?? null,
             ]);
 
-        if (! config('horizonxflow.flow.database.discover_connections', true)) {
+        if (! config('horizonxflow.flow.database.discover_connections', false)) {
             return $queueConnections->unique(fn (array $connection): string => $this->connectionKey($connection))->values()->all();
         }
 

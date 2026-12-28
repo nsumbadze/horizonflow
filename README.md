@@ -78,7 +78,7 @@ Live-flow behaviour is configured via `config/horizonxflow.php`:
 | `flow.sources`                          | `[redis]`    | Source list when `flow.source = auto`. Set via `HORIZONXFLOW_FLOW_SOURCES` (comma-separated). |
 | `flow.recent_jobs.max`                  | `50`         | Cap on per-queue job rows returned to the inspector. |
 | `flow.cache.queue_keys_ttl`             | `10`         | Seconds the list of known Redis queue names is kept in the cache store. Set to `0` to disable. |
-| `flow.cache.payload_ttl`                | `1`          | Seconds the full repository payload is memoised across requests. |
+| `flow.cache.payload_ttl`                | `3`          | Seconds the full repository payload is memoised across requests. |
 | `flow.database.connections`             | `[]`         | Explicit list of connections for the database driver. Empty means auto-discover from `queue.connections`. |
 | `flow.database.discover_connections`    | `false`      | When `true` the database driver also walks `database.connections` (driver: mysql/pgsql/sqlite/sqlsrv) to find candidate `jobs` tables. |
 | `flow.database.failed_table`            | `failed_jobs`| Table that holds failed-jobs entries. |

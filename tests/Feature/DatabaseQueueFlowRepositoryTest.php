@@ -63,6 +63,23 @@ class DatabaseQueueFlowRepositoryTest extends TestCase
         });
     }
 
+    public function test_it_does_not_discover_database_connections_when_the_option_is_missing(): void
+    {
+        config([
+            'horizonxflow.flow.database' => ['connections' => []],
+            'database.connections.reporting' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+        ]);
+
+        Schema::connection('reporting')->create('jobs', function ($table): void {
+            $table->bigIncrements('id');
+            $table->string('queue');
+        });
+
+        $connections = (fn (): array => $this->connections())->call($this->app->make(DatabaseQueueFlowRepository::class));
+
+        $this->assertNotContains('reporting', array_column($connections, 'connection'));
+    }
+
     public function test_summary_reports_pending_and_failed_counts_from_database(): void
     {
         $this->seedPendingJob(queue: 'default');

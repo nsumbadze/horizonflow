@@ -51,6 +51,6 @@ class CachedQueueFlowRepository implements QueueFlowRepository
 
     protected function payloadTtl(): int
     {
-        return max(0, (int) config('horizonxflow.flow.cache.payload_ttl', 1));
+        return max(0, (int) config('horizonxflow.flow.cache.payload_ttl', 3));
     }
 }
