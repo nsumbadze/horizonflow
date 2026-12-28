@@ -121,14 +121,14 @@ Live-flow behaviour is configured via `config/horizonxflow.php`:
 ### Abilities
 
 - `viewHorizon` — required to enter the dashboard (existing Horizon gate).
-- `controlHorizon` — required for mutation endpoints (`POST /jobs/retry/{id}`, `POST /batches/retry/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/dispatch`, `POST /flow/queues/{action}`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, `POST /masters/{action}`, `POST /supervisors/{name}/{action}`) and for the reads that back them: `GET /jobs/failed/{id}/parameters`, `GET /jobs/dispatchable`, `GET /jobs/dispatchable/parameters`, `GET /jobs/{id}/run`, `GET /flow/runs`, and `GET /flow/pauses`. When the gate is undefined, mutations are only allowed in `local` and `testing` environments; everywhere else, define the gate in `HorizonApplicationServiceProvider::gate()` to enable destructive actions for a trusted subset of users.
+- `controlHorizon` — required for mutation endpoints (`POST /jobs/retry/{id}`, `POST /batches/retry/{id}`, `POST /monitoring`, `DELETE /monitoring/{tag}`, `POST /jobs/{id}/cancel`, `POST /jobs/dispatch`, `POST /flow/queues/{action}`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, `POST /masters/{action}`, `POST /supervisors/{name}/{action}`) and for the reads that back them: `GET /jobs/failed/{id}/parameters`, `GET /jobs/dispatchable`, `GET /jobs/dispatchable/parameters`, `GET /jobs/{id}/run`, `GET /flow/runs`, and `GET /flow/pauses`. When the gate is undefined, mutations are only allowed in `local` and `testing` environments; everywhere else, define the gate in `HorizonApplicationServiceProvider::gate()` to enable destructive actions for a trusted subset of users.
 
 **Dispatching a job, cancelling a run, and pausing or removing a class or run do not accept the environment fallback.** They run or stop application code, so `controlHorizon` must be defined and must pass, whatever `APP_ENV` says — an application deployed with `APP_ENV=local` would otherwise hand both to anyone who can reach the dashboard. With the gate undefined those routes answer `403` and name the gate in the response; the dashboard hides the controls rather than offering something that cannot work. Set `dispatch.enabled` to `false` to remove dispatch entirely.
 
 | Ability | Covers |
 | ------- | ------ |
 | `viewHorizon` | Entering the dashboard. |
-| `controlHorizon` *(environment fallback applies)* | Retry, cancel one job, pause/resume queues and supervisors. |
+| `controlHorizon` *(environment fallback applies)* | Retry, start/stop monitoring a tag, cancel one job, pause/resume queues and supervisors. |
 | `controlHorizon` *(required, no fallback)* | `POST /jobs/dispatch`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, and the reads that back them. |
 
 ### Environment Variables

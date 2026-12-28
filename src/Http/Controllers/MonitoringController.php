@@ -5,6 +5,7 @@ namespace Laravel\Horizon\Http\Controllers;
 use Illuminate\Http\Request;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Contracts\TagRepository;
+use Laravel\Horizon\Http\Middleware\AuthenticateControl;
 use Laravel\Horizon\Jobs\MonitorTag;
 use Laravel\Horizon\Jobs\StopMonitoringTag;
 
@@ -34,6 +35,8 @@ class MonitoringController extends Controller
     public function __construct(JobRepository $jobs, TagRepository $tags)
     {
         parent::__construct();
+
+        $this->middleware(AuthenticateControl::class)->only(['store', 'destroy']);
 
         $this->jobs = $jobs;
         $this->tags = $tags;
