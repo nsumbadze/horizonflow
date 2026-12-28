@@ -21,13 +21,21 @@ class HorizonServiceProvider extends HorizonApplicationServiceProvider
     }
 
     /**
-     * Register the Horizon gate.
+     * Register the Horizon gates.
      *
-     * This gate determines who can access Horizon in non-local environments.
+     * The "viewHorizon" gate determines who can access Horizon in non-local environments.
+     * The "controlHorizon" gate determines who can dispatch, retry, pause, and cancel jobs,
+     * change monitored tags, and control supervisors. It applies in every environment.
      */
     protected function gate(): void
     {
         Gate::define('viewHorizon', function ($user = null) {
+            return in_array(optional($user)->email, [
+                //
+            ]);
+        });
+
+        Gate::define('controlHorizon', function ($user = null) {
             return in_array(optional($user)->email, [
                 //
             ]);

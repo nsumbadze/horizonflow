@@ -46,9 +46,9 @@ class HorizonApplicationServiceProvider extends ServiceProvider
             ]);
         });
 
-        // Optional: restrict mutating endpoints (retry, pause/continue supervisors)
-        // to a subset of viewers. When undefined, anyone who passes viewHorizon
-        // may also mutate, preserving the upstream Horizon behavior.
+        // Mutating endpoints require this gate. When undefined, retries, monitoring,
+        // and queue or supervisor controls are only permitted in the local and testing
+        // environments, while dispatching jobs and controlling runs is always forbidden.
         //
         // Gate::define('controlHorizon', function ($user) {
         //     return in_array($user->email, [

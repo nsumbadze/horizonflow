@@ -77,8 +77,8 @@ Live-flow behaviour is configured via `config/horizonxflow.php`:
 | `flow.source`                           | `redis`      | One of `redis`, `database`, `auto`, `mock`. `auto` merges every configured source into a single payload. |
 | `flow.sources`                          | `[redis]`    | Source list when `flow.source = auto`. Set via `HORIZONXFLOW_FLOW_SOURCES` (comma-separated). |
 | `flow.recent_jobs.max`                  | `50`         | Cap on per-queue job rows returned to the inspector. |
-| `flow.cache.queue_keys_ttl`             | `10`         | Seconds the Redis `SCAN` for queue keys is cached for. Set to `0` to disable. |
-| `flow.cache.payload_ttl`                | `1`          | Seconds the full repository payload is memoised across requests. |
+| `flow.cache.queue_keys_ttl`             | `10`         | Seconds the list of known Redis queue names is kept in the cache store. Set to `0` to disable. |
+| `flow.cache.payload_ttl`                | `3`          | Seconds the full repository payload is memoised across requests. |
 | `flow.database.connections`             | `[]`         | Explicit list of connections for the database driver. Empty means auto-discover from `queue.connections`. |
 | `flow.database.discover_connections`    | `false`      | When `true` the database driver also walks `database.connections` (driver: mysql/pgsql/sqlite/sqlsrv) to find candidate `jobs` tables. |
 | `flow.database.failed_table`            | `failed_jobs`| Table that holds failed-jobs entries. |
@@ -121,14 +121,14 @@ Live-flow behaviour is configured via `config/horizonxflow.php`:
 ### Abilities
 
 - `viewHorizon` — required to enter the dashboard (existing Horizon gate).
-- `controlHorizon` — required for mutation endpoints (`POST /jobs/retry/{id}`, `POST /batches/retry/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/dispatch`, `POST /flow/queues/{action}`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, `POST /masters/{action}`, `POST /supervisors/{name}/{action}`) and for the reads that back them: `GET /jobs/failed/{id}/parameters`, `GET /jobs/dispatchable`, `GET /jobs/dispatchable/parameters`, `GET /jobs/{id}/run`, `GET /flow/runs`, and `GET /flow/pauses`. When the gate is undefined, mutations are only allowed in `local` and `testing` environments; everywhere else, define the gate in `HorizonApplicationServiceProvider::gate()` to enable destructive actions for a trusted subset of users.
+- `controlHorizon` — required for mutation endpoints (`POST /jobs/retry/{id}`, `POST /batches/retry/{id}`, `POST /monitoring`, `DELETE /monitoring/{tag}`, `POST /jobs/{id}/cancel`, `POST /jobs/dispatch`, `POST /flow/queues/{action}`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, `POST /masters/{action}`, `POST /supervisors/{name}/{action}`) and for the reads that back them: `GET /jobs/failed/{id}/parameters`, `GET /jobs/dispatchable`, `GET /jobs/dispatchable/parameters`, `GET /jobs/{id}/run`, `GET /flow/runs`, and `GET /flow/pauses`. When the gate is undefined, mutations are only allowed in `local` and `testing` environments; everywhere else, define the gate in `HorizonApplicationServiceProvider::gate()` to enable destructive actions for a trusted subset of users.
 
 **Dispatching a job, cancelling a run, and pausing or removing a class or run do not accept the environment fallback.** They run or stop application code, so `controlHorizon` must be defined and must pass, whatever `APP_ENV` says — an application deployed with `APP_ENV=local` would otherwise hand both to anyone who can reach the dashboard. With the gate undefined those routes answer `403` and name the gate in the response; the dashboard hides the controls rather than offering something that cannot work. Set `dispatch.enabled` to `false` to remove dispatch entirely.
 
 | Ability | Covers |
 | ------- | ------ |
 | `viewHorizon` | Entering the dashboard. |
-| `controlHorizon` *(environment fallback applies)* | Retry, cancel one job, pause/resume queues and supervisors. |
+| `controlHorizon` *(environment fallback applies)* | Retry, start/stop monitoring a tag, cancel one job, pause/resume queues and supervisors. |
 | `controlHorizon` *(required, no fallback)* | `POST /jobs/dispatch`, `POST /flow/runs/{action}`, `POST /flow/pauses/{action}`, and the reads that back them. |
 
 ### Environment Variables
@@ -288,7 +288,7 @@ Open a failed job and press **Edit Parameters**. HorizonFlow reads the job class
 <img src="art/retry-parameters.png" alt="Editing a failed job's parameters before retrying it">
 </p>
 
-Change what you need and press **Retry With Parameters**. The job is queued as a normal retry, so it still shows up under the original job's retry history.
+Change what you need and press **Retry With Parameters**. Only the parameters you changed are sent; the rest keep the values the job was queued with. The job is queued as a normal retry, so it still shows up under the original job's retry history.
 
 What you can edit:
 
@@ -299,6 +299,7 @@ What you can edit:
 What you cannot edit, and why the panel says so next to each one:
 
 - Objects and Eloquent models. They are shown read-only rather than hidden, so you can still see what the job was carrying.
+- Parameters stored on `readonly` properties, because PHP does not allow them to be written again.
 - Queued closures, and jobs whose class no longer exists in the application.
 
 Values are cast to the parameter's declared type before the job is queued (`"9"` becomes `9` for an `int`). Anything that does not fit is rejected with a `422` and the reason, and nothing is queued. Jobs implementing `ShouldBeEncrypted` are decrypted for inspection and re-encrypted on the way out.

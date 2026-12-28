@@ -26,7 +26,9 @@ class CachedQueueFlowRepository implements QueueFlowRepository
      * Get queue flow data, reusing a short-lived cached payload when configured.
      *
      * The cache key is partitioned by the request `window` parameter so a user
-     * toggling between Last 5m and Last 1h doesn't see stale windowed counts.
+     * toggling between Last 5m and Last 1h doesn't see stale windowed counts. It
+     * is clamped to the range the repositories accept, so arbitrary values can't
+     * fill the cache store with duplicate payloads.
      *
      * @return array<string, mixed>
      */
@@ -38,7 +40,7 @@ class CachedQueueFlowRepository implements QueueFlowRepository
             return $this->inner->get();
         }
 
-        $window = (int) request()->query('window', 900);
+        $window = min(2592000, max(60, (int) request()->query('window', 900)));
 
         return $this->cache->remember(
             self::CACHE_KEY.':'.$window,
@@ -49,6 +51,6 @@ class CachedQueueFlowRepository implements QueueFlowRepository
 
     protected function payloadTtl(): int
     {
-        return max(0, (int) config('horizonxflow.flow.cache.payload_ttl', 1));
+        return max(0, (int) config('horizonxflow.flow.cache.payload_ttl', 3));
     }
 }

@@ -208,12 +208,32 @@
 
 
             /**
+             * Determine whether a form field differs from the job's original value.
+             */
+            parameterChanged(field, original) {
+                if (field.isNull || original.isNull) {
+                    return field.isNull !== original.isNull;
+                }
+
+                return String(field.value) !== String(original.value);
+            },
+
+
+            /**
              * Retry the job using the edited parameters.
+             *
+             * Only changed fields are sent, so untouched parameters keep the exact
+             * values the job was queued with.
              */
             retryWithParameters() {
                 let parameters = {};
+                const originals = this.buildParameterForm(this.parameters.parameters);
 
                 for (const [name, field] of Object.entries(this.parameterForm)) {
+                    if (! this.parameterChanged(field, originals[name])) {
+                        continue;
+                    }
+
                     if (field.isNull) {
                         parameters[name] = null;
 

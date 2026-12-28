@@ -4,6 +4,7 @@ namespace Laravel\Horizon\Repositories;
 
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Redis\Factory as RedisFactory;
 use Illuminate\Support\Str;
 use Laravel\Horizon\Contracts\JobControlRepository;
@@ -24,16 +25,14 @@ class RedisQueueFlowRepository implements QueueFlowRepository
     public const DEFAULT_RECENT_JOBS_LIMIT = 50;
 
     /**
-     * Seconds the Redis `queues:*` SCAN result is reused across refreshes.
+     * Seconds the list of known Redis queue names is reused across refreshes.
      */
     public const DEFAULT_QUEUE_KEYS_TTL = 10;
 
     /**
-     * Process-wide cache of discovered Redis queue keys keyed by connection.
-     *
-     * @var array<int, array{expires_at: float, keys: array<int, string>}>
+     * Cache key used to share the known Redis queue names between processes.
      */
-    protected static array $queueKeyCache = [];
+    public const QUEUE_NAMES_CACHE_KEY = 'horizonxflow:flow:redis-queues';
 
     /**
      * Create a new Redis queue flow repository.
@@ -45,16 +44,9 @@ class RedisQueueFlowRepository implements QueueFlowRepository
         protected SupervisorRepository $supervisors,
         protected ?RedisFactory $redis = null,
         protected ?JobControlRepository $controls = null,
+        protected ?CacheRepository $cache = null,
     ) {
         //
-    }
-
-    /**
-     * Clear the in-memory queue keys cache. Primarily intended for tests.
-     */
-    public static function flushQueueKeyCache(): void
-    {
-        self::$queueKeyCache = [];
     }
 
     /**
@@ -126,15 +118,11 @@ class RedisQueueFlowRepository implements QueueFlowRepository
             })
             ->all();
 
-        foreach ($this->configuredRedisQueues() as $name) {
+        foreach ($this->knownRedisQueues() as $name) {
             $queues[$name] ??= $this->emptyQueue($name);
         }
 
-        foreach ($this->measuredRedisQueues() as $name) {
-            $queues[$name] ??= $this->emptyQueue($name);
-        }
-
-        foreach ($this->discoveredRedisQueues() as $name => $discovered) {
+        foreach ($this->discoveredRedisQueues(array_keys($queues)) as $name => $discovered) {
             $queue = $queues[$name] ?? $this->emptyQueue($name);
             $queue['length'] = max((int) $queue['length'], $discovered['length']);
             $queue['delayed'] = max((int) $queue['delayed'], $discovered['delayed']);
@@ -460,9 +448,15 @@ class RedisQueueFlowRepository implements QueueFlowRepository
     }
 
     /**
+     * Measure the Redis keys of the given queues.
+     *
+     * The keys are derived from queue names Horizon already knows about, so the
+     * keyspace never has to be walked with a blocking KEYS or a full SCAN.
+     *
+     * @param  array<int, string>  $names
      * @return array<string, array{length: int, delayed: int, reserved: int}>
      */
-    protected function discoveredRedisQueues(): array
+    protected function discoveredRedisQueues(array $names): array
     {
         $connection = $this->redisConnection();
 
@@ -470,19 +464,35 @@ class RedisQueueFlowRepository implements QueueFlowRepository
             return [];
         }
 
-        $queues = [];
+        return collect($names)
+            ->flatMap(fn (string $name): array => explode(',', $this->queueName($name)))
+            ->filter()
+            ->unique()
+            ->mapWithKeys(fn (string $queue): array => [
+                $this->redisQueueKey($queue) => $this->redisQueueSnapshot($connection, $queue),
+            ])
+            ->all();
+    }
 
-        foreach ($this->cachedRedisQueueKeys($connection) as $key) {
-            $queue = $this->queueNameFromRedisKey($key);
+    /**
+     * Get the queue names known from the supervisor configuration and metrics.
+     *
+     * @return array<int, string>
+     */
+    protected function knownRedisQueues(): array
+    {
+        $resolver = fn (): array => array_values(array_unique([
+            ...$this->configuredRedisQueues(),
+            ...$this->measuredRedisQueues(),
+        ]));
 
-            if ($queue === null) {
-                continue;
-            }
+        $ttl = $this->queueKeysTtl();
 
-            $queues[$this->redisQueueKey($queue)] = $this->redisQueueSnapshot($connection, $queue);
+        if ($ttl <= 0 || $this->cache === null) {
+            return $resolver();
         }
 
-        return $queues;
+        return $this->cache->remember(self::QUEUE_NAMES_CACHE_KEY, $ttl, $resolver);
     }
 
     /**
@@ -559,69 +569,6 @@ class RedisQueueFlowRepository implements QueueFlowRepository
     }
 
     /**
-     * @return array<int, string>
-     */
-    protected function cachedRedisQueueKeys(mixed $connection): array
-    {
-        $ttl = $this->queueKeysTtl();
-
-        if ($ttl <= 0) {
-            return $this->redisQueueKeys($connection);
-        }
-
-        $cacheKey = is_object($connection) ? spl_object_id($connection) : 0;
-        $entry = self::$queueKeyCache[$cacheKey] ?? null;
-        $now = microtime(true);
-
-        if ($entry !== null && $entry['expires_at'] > $now) {
-            return $entry['keys'];
-        }
-
-        $keys = $this->redisQueueKeys($connection);
-
-        self::$queueKeyCache[$cacheKey] = [
-            'expires_at' => $now + $ttl,
-            'keys' => $keys,
-        ];
-
-        return $keys;
-    }
-
-    /**
-     * @return array<int, string>
-     */
-    protected function redisQueueKeys(mixed $connection): array
-    {
-        try {
-            $keys = [];
-            $cursor = null;
-
-            do {
-                $scan = $connection->scan($cursor ?? 0, ['match' => 'queues:*', 'count' => 100]);
-
-                if (! is_array($scan)) {
-                    break;
-                }
-
-                [$cursor, $results] = $scan;
-                $keys = [...$keys, ...(array) $results];
-            } while ((int) $cursor > 0);
-
-            if ($keys !== []) {
-                return $keys;
-            }
-        } catch (Throwable) {
-            //
-        }
-
-        try {
-            return (array) $connection->keys('queues:*');
-        } catch (Throwable) {
-            return [];
-        }
-    }
-
-    /**
      * @return array{length: int, delayed: int, reserved: int}
      */
     protected function redisQueueSnapshot(mixed $connection, string $queue): array
@@ -635,15 +582,6 @@ class RedisQueueFlowRepository implements QueueFlowRepository
         } catch (Throwable) {
             return ['length' => 0, 'delayed' => 0, 'reserved' => 0];
         }
-    }
-
-    protected function queueNameFromRedisKey(string $key): ?string
-    {
-        if (! preg_match('/queues:([^:]+)(?::(?:delayed|reserved))?$/', $key, $matches)) {
-            return null;
-        }
-
-        return $matches[1];
     }
 
     /**

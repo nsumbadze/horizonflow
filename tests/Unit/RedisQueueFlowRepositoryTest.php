@@ -2,6 +2,8 @@
 
 namespace Laravel\Horizon\Tests\Unit;
 
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Laravel\Horizon\Contracts\JobControlRepository;
@@ -15,13 +17,6 @@ use Mockery;
 
 class RedisQueueFlowRepositoryTest extends UnitTest
 {
-    protected function tearDown(): void
-    {
-        RedisQueueFlowRepository::flushQueueKeyCache();
-
-        parent::tearDown();
-    }
-
     public function test_it_uses_pending_jobs_when_workload_is_empty(): void
     {
         Carbon::setTestNow(Carbon::createFromTimestamp(1000));
@@ -482,30 +477,29 @@ class RedisQueueFlowRepositoryTest extends UnitTest
         $this->assertSame('operator:1', $payload['paused_by']);
     }
 
-    public function test_it_caches_discovered_redis_queue_keys_within_ttl(): void
+    public function test_it_shares_known_queue_names_through_the_cache_store(): void
     {
-        $repository = $this->repository([], collect());
-        $repository->queueKeysTtlOverride = 60;
+        $cache = new Repository(new ArrayStore);
 
-        $connection = new \stdClass();
+        $first = $this->repository([], collect(), measuredQueues: ['alpha'], cache: $cache);
+        $first->queueKeysTtlOverride = 60;
 
-        $this->assertSame(['queues:alpha'], $repository->callCachedRedisQueueKeys($connection));
-        $this->assertSame(['queues:alpha'], $repository->callCachedRedisQueueKeys($connection));
+        $second = $this->repository([], collect(), measuredQueues: ['beta'], cache: $cache);
+        $second->queueKeysTtlOverride = 60;
 
-        $this->assertSame(1, $repository->fetchCount);
+        $this->assertSame(['redis:alpha'], $first->callKnownRedisQueues());
+        $this->assertSame(['redis:alpha'], $second->callKnownRedisQueues());
     }
 
-    public function test_it_refetches_redis_queue_keys_when_cache_is_disabled(): void
+    public function test_it_does_not_cache_known_queue_names_when_the_ttl_is_zero(): void
     {
-        $repository = $this->repository([], collect());
+        $cache = new Repository(new ArrayStore);
+
+        $repository = $this->repository([], collect(), measuredQueues: ['alpha'], cache: $cache);
         $repository->queueKeysTtlOverride = 0;
 
-        $connection = new \stdClass();
-
-        $repository->callCachedRedisQueueKeys($connection);
-        $repository->callCachedRedisQueueKeys($connection);
-
-        $this->assertSame(2, $repository->fetchCount);
+        $this->assertSame(['redis:alpha'], $repository->callKnownRedisQueues());
+        $this->assertFalse($cache->has(RedisQueueFlowRepository::QUEUE_NAMES_CACHE_KEY));
     }
 
     /**
@@ -542,7 +536,7 @@ class RedisQueueFlowRepositoryTest extends UnitTest
         ], $repository->exposedEvents());
     }
 
-    protected function repository(array $workloadQueues, Collection $pendingJobs, ?Collection $failedJobs = null, int $throughput = 0, array $discoveredQueues = [], array $configuredQueues = [], ?Collection $completedJobs = null, array $measuredQueues = [], ?Collection $cancelledJobs = null, ?JobControlRepository $controls = null): RedisQueueFlowRepository
+    protected function repository(array $workloadQueues, Collection $pendingJobs, ?Collection $failedJobs = null, int $throughput = 0, array $discoveredQueues = [], array $configuredQueues = [], ?Collection $completedJobs = null, array $measuredQueues = [], ?Collection $cancelledJobs = null, ?JobControlRepository $controls = null, ?Repository $cache = null): RedisQueueFlowRepository
     {
         $workload = Mockery::mock(WorkloadRepository::class);
         $workload->shouldReceive('get')->byDefault()->andReturn($workloadQueues);
@@ -564,12 +558,12 @@ class RedisQueueFlowRepositoryTest extends UnitTest
             Mockery::mock(SupervisorRepository::class),
             null,
             $controls,
+            $cache
         ) extends RedisQueueFlowRepository {
             public array $discoveredQueues = [];
             public array $configuredQueues = [];
             public ?int $recentJobsLimitOverride = null;
             public ?int $queueKeysTtlOverride = null;
-            public int $fetchCount = 0;
 
             public function exposedQueues(): Collection
             {
@@ -581,9 +575,9 @@ class RedisQueueFlowRepositoryTest extends UnitTest
                 return $this->queue($queue);
             }
 
-            public function callCachedRedisQueueKeys(mixed $connection): array
+            public function callKnownRedisQueues(): array
             {
-                return $this->cachedRedisQueueKeys($connection);
+                return $this->knownRedisQueues();
             }
 
             public function callCompletedInWindow(int $window, int $throughputPerMinute, int $observed): int
@@ -596,7 +590,7 @@ class RedisQueueFlowRepositoryTest extends UnitTest
                 return $this->configuredQueues;
             }
 
-            protected function discoveredRedisQueues(): array
+            protected function discoveredRedisQueues(array $names): array
             {
                 return $this->discoveredQueues;
             }
@@ -609,13 +603,6 @@ class RedisQueueFlowRepositoryTest extends UnitTest
             protected function queueKeysTtl(): int
             {
                 return $this->queueKeysTtlOverride ?? parent::queueKeysTtl();
-            }
-
-            protected function redisQueueKeys(mixed $connection): array
-            {
-                $this->fetchCount++;
-
-                return ['queues:alpha'];
             }
         };
 
