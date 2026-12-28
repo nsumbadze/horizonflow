@@ -294,9 +294,10 @@ class JobParameterInspector
         }
 
         $properties = $this->propertyValues($command);
+        $readonly = $this->readonlyProperties($command);
 
-        $parameters = array_map(function ($parameter) use ($properties) {
-            return $this->describeParameter($parameter, $properties);
+        $parameters = array_map(function ($parameter) use ($properties, $readonly) {
+            return $this->describeParameter($parameter, $properties, $readonly);
         }, $constructor->getParameters());
 
         $editable = collect($parameters)->contains('editable', true);
@@ -314,9 +315,10 @@ class JobParameterInspector
      *
      * @param  \ReflectionParameter  $parameter
      * @param  array<string, mixed>  $properties
+     * @param  array<int, string>  $readonly
      * @return array<string, mixed>
      */
-    protected function describeParameter($parameter, array $properties)
+    protected function describeParameter($parameter, array $properties, array $readonly)
     {
         $name = $parameter->getName();
         $type = $this->describeType($parameter);
@@ -351,6 +353,13 @@ class JobParameterInspector
             return array_merge($described, [
                 'preview' => $this->previewValue($value),
                 'reason' => 'Only scalar values and plain arrays may be edited.',
+            ]);
+        }
+
+        if (in_array($name, $readonly, true)) {
+            return array_merge($described, [
+                'preview' => json_encode($value, JSON_INVALID_UTF8_SUBSTITUTE),
+                'reason' => 'The job stores this parameter on a readonly property.',
             ]);
         }
 
@@ -431,6 +440,30 @@ class JobParameterInspector
         }
 
         return $values;
+    }
+
+    /**
+     * Get the names of the command's properties that may not be written again.
+     *
+     * @param  object  $command
+     * @return array<int, string>
+     */
+    protected function readonlyProperties($command)
+    {
+        // Readonly properties were introduced in PHP 8.1...
+        if (! method_exists(ReflectionProperty::class, 'isReadOnly')) {
+            return [];
+        }
+
+        $names = [];
+
+        for ($class = new ReflectionClass($command); $class; $class = $class->getParentClass()) {
+            foreach ($class->getProperties() as $property) {
+                $names[$property->getName()] ??= $property->isReadOnly();
+            }
+        }
+
+        return array_keys(array_filter($names));
     }
 
     /**

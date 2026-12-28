@@ -8,6 +8,7 @@ use Illuminate\Queue\CallQueuedClosure;
 use Laravel\Horizon\Exceptions\InvalidJobParameterException;
 use Laravel\Horizon\JobParameterInspector;
 use Laravel\Horizon\Tests\Feature\Jobs\JobWithParameters;
+use Laravel\Horizon\Tests\Feature\Jobs\JobWithReadonlyParameters;
 use Orchestra\Testbench\TestCase;
 
 class JobParameterInspectorTest extends TestCase
@@ -119,6 +120,51 @@ class JobParameterInspectorTest extends TestCase
         $this->inspector()->applyOverrides($this->payloadFor($this->job()), ['scheduledFor' => 'tomorrow']);
     }
 
+    public function test_it_marks_readonly_properties_as_not_editable(): void
+    {
+        $this->requireReadonlyProperties();
+
+        $payload = $this->payloadFor(new JobWithReadonlyParameters(42, ['chunk' => 100], 'import'));
+
+        $description = $this->inspector()->inspect($payload);
+        $parameters = collect($description['parameters'])->keyBy('name');
+
+        $this->assertTrue($description['editable']);
+        $this->assertTrue($parameters['name']['editable']);
+
+        $this->assertFalse($parameters['orderId']['editable']);
+        $this->assertSame('42', $parameters['orderId']['preview']);
+        $this->assertSame('The job stores this parameter on a readonly property.', $parameters['orderId']['reason']);
+
+        $this->assertFalse($parameters['options']['editable']);
+        $this->assertSame('{"chunk":100}', $parameters['options']['preview']);
+    }
+
+    public function test_it_updates_editable_parameters_next_to_readonly_properties(): void
+    {
+        $this->requireReadonlyProperties();
+
+        $payload = $this->payloadFor(new JobWithReadonlyParameters(42, ['chunk' => 100], 'import'));
+
+        $command = unserialize($this->inspector()->applyOverrides($payload, ['name' => 'export'])['data']['command']);
+
+        $this->assertSame('export', $command->name);
+        $this->assertSame(42, $command->orderId);
+    }
+
+    public function test_it_rejects_overrides_for_readonly_properties(): void
+    {
+        $this->requireReadonlyProperties();
+
+        $this->expectException(InvalidJobParameterException::class);
+        $this->expectExceptionMessage('The [orderId] parameter may not be edited. The job stores this parameter on a readonly property.');
+
+        $this->inspector()->applyOverrides(
+            $this->payloadFor(new JobWithReadonlyParameters(42, ['chunk' => 100], 'import')),
+            ['orderId' => 43]
+        );
+    }
+
     public function test_it_rejects_values_that_do_not_match_the_parameter_type(): void
     {
         $this->expectException(InvalidJobParameterException::class);
@@ -162,6 +208,16 @@ class JobParameterInspectorTest extends TestCase
 
         $this->assertNotSame($payload['data']['command'], $updated['data']['command']);
         $this->assertSame('encrypted', unserialize($encrypter->decrypt($updated['data']['command']))->name);
+    }
+
+    /**
+     * Skip the test on PHP versions without readonly properties.
+     */
+    protected function requireReadonlyProperties(): void
+    {
+        if (PHP_VERSION_ID < 80100) {
+            $this->markTestSkipped('Readonly properties require PHP 8.1.');
+        }
     }
 
     /**

@@ -288,7 +288,7 @@ Open a failed job and press **Edit Parameters**. HorizonFlow reads the job class
 <img src="art/retry-parameters.png" alt="Editing a failed job's parameters before retrying it">
 </p>
 
-Change what you need and press **Retry With Parameters**. The job is queued as a normal retry, so it still shows up under the original job's retry history.
+Change what you need and press **Retry With Parameters**. Only the parameters you changed are sent; the rest keep the values the job was queued with. The job is queued as a normal retry, so it still shows up under the original job's retry history.
 
 What you can edit:
 
@@ -299,6 +299,7 @@ What you can edit:
 What you cannot edit, and why the panel says so next to each one:
 
 - Objects and Eloquent models. They are shown read-only rather than hidden, so you can still see what the job was carrying.
+- Parameters stored on `readonly` properties, because PHP does not allow them to be written again.
 - Queued closures, and jobs whose class no longer exists in the application.
 
 Values are cast to the parameter's declared type before the job is queued (`"9"` becomes `9` for an `int`). Anything that does not fit is rejected with a `422` and the reason, and nothing is queued. Jobs implementing `ShouldBeEncrypted` are decrypted for inspection and re-encrypted on the way out.
